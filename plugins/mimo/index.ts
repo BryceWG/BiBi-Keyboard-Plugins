@@ -1,0 +1,444 @@
+import type {
+  AsrPlugin,
+  AsrSessionContext,
+  AudioHandle,
+  BatchRecognizeResult,
+  HttpResponse,
+} from "../../sdk/plugin";
+
+const MODEL_ASR = "mimo-v2.5-asr";
+const MODEL_AUDIO_UNDERSTANDING = "mimo-v2.5";
+const DEFAULT_ENDPOINT = "https://api.xiaomimimo.com/v1/chat/completions";
+const ENDPOINT_PRESETS: Record<string, string> = {
+  cn: "https://token-plan-cn.xiaomimimo.com/v1/chat/completions",
+  sgp: "https://token-plan-sgp.xiaomimimo.com/v1/chat/completions",
+  ams: "https://token-plan-ams.xiaomimimo.com/v1/chat/completions",
+  paygo: DEFAULT_ENDPOINT,
+};
+const DEFAULT_PROMPT = "请将以下音频准确转写为文字";
+const DEFAULT_SYSTEM_PROMPT =
+  "你是一个语音识别助手。请将用户输入的音频准确转写为文字，直接输出转写结果，不要添加任何额外说明。";
+const DEFAULT_AUDIO_UNDERSTANDING_USER_TEXT = "请将这段音频准确转写为文字，直接输出转写结果。";
+const AUDIO_UNDERSTANDING_MAX_TOKENS = 4096;
+const API_KEY_FIELD_BY_PRESET: Record<string, string> = {
+  cn: "apiKeyCn",
+  sgp: "apiKeySgp",
+  ams: "apiKeyAms",
+  paygo: "apiKeyPaygo",
+  custom: "apiKeyCustom",
+};
+const API_KEY_LABEL = {
+  default: "MiMo API Key",
+  "zh-CN": "MiMo API Key",
+  "zh-TW": "MiMo API Key",
+  ja: "MiMo APIキー",
+  ar: "مفتاح MiMo API",
+};
+
+function isAudioUnderstandingModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower === MODEL_AUDIO_UNDERSTANDING ||
+    (model.startsWith(MODEL_AUDIO_UNDERSTANDING) && !lower.endsWith("-asr"));
+}
+
+function parseJson(response: HttpResponse): unknown {
+  try {
+    return response.json();
+  } catch (error) {
+    host.http.markBusinessError(response.requestId, "INVALID_JSON", "Response body is not valid JSON");
+    throw error;
+  }
+}
+
+function handleBusinessError(response: HttpResponse, data: unknown): BatchRecognizeResult | null {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
+  const errorValue = (data as Record<string, unknown>).error;
+  if (errorValue && typeof errorValue === "object" && !Array.isArray(errorValue)) {
+    const errorRecord = errorValue as Record<string, unknown>;
+    const rawCode = errorRecord.code;
+    const code = typeof rawCode === "string" || (typeof rawCode === "number" && Number.isFinite(rawCode))
+      ? rawCode
+      : "API_ERROR";
+    const message = typeof errorRecord.message === "string" && errorRecord.message.trim().length > 0
+      ? errorRecord.message.trim()
+      : "API error";
+    host.http.markBusinessError(response.requestId, code, message);
+    return { error: { code, message, retryable: false } };
+  }
+  if (typeof errorValue === "string" && errorValue.trim().length > 0) {
+    const message = errorValue.trim();
+    host.http.markBusinessError(response.requestId, "API_ERROR", message);
+    return { error: { code: "API_ERROR", message, retryable: false } };
+  }
+  return null;
+}
+
+const plugin: AsrPlugin = {
+  manifest: {
+    id: "mimo",
+    legacyIds: ["mimo_asr"],
+    name: {
+      default: "小米 MiMo",
+      "zh-CN": "小米 MiMo",
+      "zh-TW": "小米 MiMo",
+      ja: "小米 MiMo",
+      ar: "小米 MiMo",
+    },
+    description: {
+      default: "Xiaomi MiMo speech recognition (MiMo ASR).",
+      "zh-CN": "小米 MiMo 语音识别（MiMo ASR）。",
+      "zh-TW": "小米 MiMo 語音辨識（MiMo ASR）。",
+      ja: "小米 MiMo 音声認識（MiMo ASR）。",
+      ar: "التعرّف على الكلام عبر Xiaomi MiMo (MiMo ASR).",
+    },
+    version: "1.0.0",
+    minApiVersion: 1,
+    tags: ["online", "non_streaming", "custom"],
+    capabilities: ["batch", "backup_candidate"],
+    allowedDomains: [
+      "api.xiaomimimo.com",
+      "token-plan-cn.xiaomimimo.com",
+      "token-plan-sgp.xiaomimimo.com",
+      "token-plan-ams.xiaomimimo.com",
+    ],
+    allowUserConfiguredEndpointHost: true,
+    batchAudioFormat: "wav_16k_mono",
+    logRedaction: {
+      sensitiveHeaders: ["api-key"],
+    },
+    configSchema: [
+      {
+        key: "endpointPreset",
+        type: "select",
+        role: "runtime_option",
+        required: true,
+        defaultValue: "paygo",
+        options: [
+          {
+            value: "cn",
+            label: {
+              default: "Token Plan (Mainland China)",
+              "zh-CN": "Token Plan（中国大陆）",
+              "zh-TW": "Token Plan（中國大陸）",
+              ja: "Token Plan（中国大陸）",
+              ar: "Token Plan (الصين القارية)",
+            },
+          },
+          {
+            value: "sgp",
+            label: {
+              default: "Token Plan (Singapore)",
+              "zh-CN": "Token Plan（新加坡）",
+              "zh-TW": "Token Plan（新加坡）",
+              ja: "Token Plan（シンガポール）",
+              ar: "Token Plan (سنغافورة)",
+            },
+          },
+          {
+            value: "ams",
+            label: {
+              default: "Token Plan (Europe)",
+              "zh-CN": "Token Plan（欧洲）",
+              "zh-TW": "Token Plan（歐洲）",
+              ja: "Token Plan（ヨーロッパ）",
+              ar: "Token Plan (أوروبا)",
+            },
+          },
+          {
+            value: "paygo",
+            label: {
+              default: "Pay-as-you-go",
+              "zh-CN": "按量付费",
+              "zh-TW": "按量付費",
+              ja: "従量課金",
+              ar: "الدفع حسب الاستخدام",
+            },
+          },
+          {
+            value: "custom",
+            label: {
+              default: "Custom",
+              "zh-CN": "自定义",
+              "zh-TW": "自訂",
+              ja: "カスタム",
+              ar: "مخصص",
+            },
+          },
+        ],
+        label: {
+          default: "Request endpoint",
+          "zh-CN": "请求端点",
+          "zh-TW": "請求端點",
+          ja: "エンドポイント",
+          ar: "نقطة النهاية",
+        },
+      },
+      {
+        key: "endpoint",
+        type: "text",
+        role: "endpoint",
+        required: true,
+        defaultValue: DEFAULT_ENDPOINT,
+        visibleWhen: { field: "endpointPreset", equals: "custom" },
+        label: {
+          default: "MiMo Endpoint",
+          "zh-CN": "MiMo Endpoint",
+          "zh-TW": "MiMo Endpoint",
+          ja: "MiMo Endpoint",
+          ar: "نقطة نهاية MiMo",
+        },
+      },
+      {
+        key: "apiKeyCn",
+        type: "secret",
+        role: "credential",
+        required: true,
+        visibleWhen: { field: "endpointPreset", equals: "cn" },
+        label: API_KEY_LABEL,
+      },
+      {
+        key: "apiKeySgp",
+        type: "secret",
+        role: "credential",
+        required: true,
+        visibleWhen: { field: "endpointPreset", equals: "sgp" },
+        label: API_KEY_LABEL,
+      },
+      {
+        key: "apiKeyAms",
+        type: "secret",
+        role: "credential",
+        required: true,
+        visibleWhen: { field: "endpointPreset", equals: "ams" },
+        label: API_KEY_LABEL,
+      },
+      {
+        key: "apiKeyPaygo",
+        type: "secret",
+        role: "credential",
+        required: true,
+        visibleWhen: { field: "endpointPreset", equals: "paygo" },
+        label: API_KEY_LABEL,
+      },
+      {
+        key: "apiKeyCustom",
+        type: "secret",
+        role: "credential",
+        required: true,
+        visibleWhen: { field: "endpointPreset", equals: "custom" },
+        label: API_KEY_LABEL,
+      },
+      {
+        key: "model",
+        type: "select",
+        role: "model",
+        required: true,
+        defaultValue: MODEL_ASR,
+        options: [
+          { value: MODEL_ASR, label: MODEL_ASR },
+          { value: MODEL_AUDIO_UNDERSTANDING, label: MODEL_AUDIO_UNDERSTANDING },
+        ],
+        label: {
+          default: "Recognition model",
+          "zh-CN": "识别模型",
+          "zh-TW": "辨識模型",
+          ja: "認識モデル",
+          ar: "نموذج التعرّف",
+        },
+      },
+      {
+        key: "language",
+        type: "select",
+        role: "language",
+        required: true,
+        defaultValue: "auto",
+        options: [
+          {
+            value: "auto",
+            label: { default: "Auto detect", "zh-CN": "自动检测", "zh-TW": "自動偵測", ja: "自動検出", ar: "اكتشاف تلقائي" },
+          },
+          {
+            value: "zh",
+            label: { default: "Chinese", "zh-CN": "中文", "zh-TW": "中文", ja: "中国語", ar: "الصينية" },
+          },
+          {
+            value: "en",
+            label: { default: "English", "zh-CN": "英文", "zh-TW": "英文", ja: "英語", ar: "الإنجليزية" },
+          },
+        ],
+        label: {
+          default: "Recognition language",
+          "zh-CN": "识别语言",
+          "zh-TW": "辨識語言",
+          ja: "認識言語",
+          ar: "لغة التعرّف",
+        },
+      },
+      {
+        key: "disableThinking",
+        type: "switch",
+        role: "runtime_option",
+        defaultValue: false,
+        visibleWhen: { field: "model", notEquals: MODEL_ASR },
+        explainer: {
+          offDesc: {
+            default: "Uses the model default thinking mode, which may be more careful but slower.",
+            "zh-CN": "使用模型默认的思考模式，可能更仔细但更慢。",
+            "zh-TW": "使用模型預設的思考模式，可能更仔細但較慢。",
+            ja: "モデル既定の思考モードを使います。より慎重になる一方で遅くなりやすいです。",
+            ar: "يستخدم وضع التفكير الافتراضي للنموذج، وقد يكون أدق لكنه أبطأ.",
+          },
+          onDesc: {
+            default: "Disables thinking for faster transcription that stays closer to the original audio.",
+            "zh-CN": "关闭思考，转写更快，也更贴近原始音频内容。",
+            "zh-TW": "關閉思考，轉寫更快，也更貼近原始音訊內容。",
+            ja: "思考を無効化し、元の音声により近い、より速い文字起こしを行います。",
+            ar: "يعطّل التفكير لنسخ أسرع يبقى أقرب إلى الصوت الأصلي.",
+          },
+        },
+        label: {
+          default: "Disable thinking",
+          "zh-CN": "禁用推理",
+          "zh-TW": "停用推理",
+          ja: "推論を無効化",
+          ar: "تعطيل التفكير",
+        },
+      },
+      {
+        key: "prompt",
+        type: "text",
+        role: "prompt",
+        multiline: true,
+        defaultValue: DEFAULT_PROMPT,
+        visibleWhen: { field: "model", notEquals: MODEL_ASR },
+        label: {
+          default: "System Prompt (v2.5 only)",
+          "zh-CN": "System Prompt（仅 v2.5 支持）",
+          "zh-TW": "System Prompt（僅 v2.5 支援）",
+          ja: "System Prompt（v2.5のみ）",
+          ar: "موجّه النظام (v2.5 فقط)",
+        },
+      },
+    ],
+  },
+
+  async recognize(audio: AudioHandle, ctx: AsrSessionContext): Promise<BatchRecognizeResult> {
+    const endpointPreset = String(ctx.config.endpointPreset ?? "").trim();
+    const apiKeyField = API_KEY_FIELD_BY_PRESET[endpointPreset];
+    const apiKey = apiKeyField ? String(ctx.config[apiKeyField] ?? "").trim() : "";
+    if (!apiKey) {
+      return {
+        error: {
+          code: "MISSING_API_KEY",
+          message: "Please configure MiMo API Key first",
+          retryable: false,
+        },
+      };
+    }
+    const model = String(ctx.config.model ?? "").trim();
+    if (!model) {
+      return {
+        error: {
+          code: "MISSING_MODEL",
+          message: "Please configure MiMo model first",
+          retryable: false,
+        },
+      };
+    }
+    const storedEndpoint = String(ctx.config.endpoint ?? "").trim();
+    const endpoint = endpointPreset === "custom"
+      ? storedEndpoint
+      : (ENDPOINT_PRESETS[endpointPreset] ?? storedEndpoint);
+    if (!endpoint) {
+      return {
+        error: {
+          code: "MISSING_ENDPOINT",
+          message: "Please configure MiMo endpoint first",
+          retryable: false,
+        },
+      };
+    }
+
+    const language = String(ctx.config.language ?? "").trim();
+    const isAuModel = isAudioUnderstandingModel(model);
+    const rawPrompt = String(ctx.config.prompt ?? "");
+    const prompt = rawPrompt.trim().length > 0 ? rawPrompt : DEFAULT_SYSTEM_PROMPT;
+    const disableThinking = Boolean(ctx.config.disableThinking);
+    const audioUrl = `data:${audio.mimeType};base64,${host.crypto.base64Encode(audio)}`;
+
+    const content: Array<Record<string, unknown>> = [
+      {
+        type: "input_audio",
+        input_audio: { data: audioUrl },
+      },
+    ];
+    if (isAuModel) {
+      content.push({ type: "text", text: DEFAULT_AUDIO_UNDERSTANDING_USER_TEXT });
+    }
+    const messages: Array<Record<string, unknown>> = [];
+    if (isAuModel && prompt.length > 0) {
+      messages.push({ role: "system", content: prompt });
+    }
+    messages.push({ role: "user", content });
+
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+    };
+    if (isAuModel) {
+      body.max_completion_tokens = AUDIO_UNDERSTANDING_MAX_TOKENS;
+      if (disableThinking) {
+        body.thinking = { type: "disabled" };
+      }
+    } else {
+      body.asr_options = { language };
+    }
+
+    const response = await host.http.request({
+      url: endpoint,
+      method: "POST",
+      headers: {
+        "api-key": apiKey,
+      },
+      jsonBody: body,
+    });
+
+    if (!response.ok) {
+      return {
+        error: {
+          code: response.status,
+          message: `HTTP ${response.status}`,
+          retryable: response.status === 429 || response.status >= 500,
+        },
+      };
+    }
+
+    const data = parseJson(response);
+    const businessError = handleBusinessError(response, data);
+    if (businessError) return businessError;
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      return { text: "" };
+    }
+    const choices = (data as Record<string, unknown>).choices;
+    if (!Array.isArray(choices) || choices.length === 0) return { text: "" };
+    const firstChoice = choices[0];
+    if (firstChoice === null || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+      return { text: "" };
+    }
+    const message = (firstChoice as Record<string, unknown>).message;
+    if (message === null || typeof message !== "object" || Array.isArray(message)) {
+      return { text: "" };
+    }
+    const messageRecord = message as Record<string, unknown>;
+    const contentText = typeof messageRecord.content === "string" ? messageRecord.content.trim() : "";
+    if (contentText.length > 0 || !isAuModel) {
+      return { text: contentText };
+    }
+    const reasoning = typeof messageRecord.reasoning_content === "string"
+      ? messageRecord.reasoning_content.trim()
+      : "";
+    return { text: reasoning };
+  },
+};
+
+export default plugin;

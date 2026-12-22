@@ -1,0 +1,16 @@
+{
+  "name": "bibi-keyboard-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Official BiBi-Keyboard ASR plugin sources, SDK v1 types, and local single-file build tooling.",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node scripts/build-plugins.mjs",
+    "check": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

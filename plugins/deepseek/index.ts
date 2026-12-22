@@ -1,0 +1,137 @@
+import type {
+  AsrPlugin,
+  AsrSessionContext,
+  AudioHandle,
+  AudioSpecOverride,
+  BatchRecognizeResult,
+  HttpResponse,
+} from "../../sdk/plugin";
+
+const ENDPOINT = "https://api.deepseek.com/v1/tools/asr";
+
+function parseJson(response: HttpResponse): unknown {
+  try {
+    return response.json();
+  } catch (error) {
+    host.http.markBusinessError(response.requestId, "INVALID_JSON", "Response body is not valid JSON");
+    throw error;
+  }
+}
+
+function handleBusinessError(response: HttpResponse, data: unknown): BatchRecognizeResult | null {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
+  const errorValue = (data as Record<string, unknown>).error;
+  if (errorValue && typeof errorValue === "object" && !Array.isArray(errorValue)) {
+    const errorRecord = errorValue as Record<string, unknown>;
+    const rawCode = errorRecord.code;
+    const code = typeof rawCode === "string" || (typeof rawCode === "number" && Number.isFinite(rawCode))
+      ? rawCode
+      : "API_ERROR";
+    const message = typeof errorRecord.message === "string" && errorRecord.message.trim().length > 0
+      ? errorRecord.message.trim()
+      : "API error";
+    host.http.markBusinessError(response.requestId, code, message);
+    return { error: { code, message, retryable: false } };
+  }
+  if (typeof errorValue === "string" && errorValue.trim().length > 0) {
+    const message = errorValue.trim();
+    host.http.markBusinessError(response.requestId, "API_ERROR", message);
+    return { error: { code: "API_ERROR", message, retryable: false } };
+  }
+  return null;
+}
+
+const plugin: AsrPlugin = {
+  manifest: {
+    id: "deepseek",
+    name: {
+      default: "DeepSeek",
+      "zh-CN": "DeepSeek",
+      "zh-TW": "DeepSeek",
+      ja: "DeepSeek",
+      ar: "DeepSeek",
+    },
+    description: {
+      default: "DeepSeek speech recognition.",
+      "zh-CN": "DeepSeek 语音识别。",
+      "zh-TW": "DeepSeek 語音辨識。",
+      ja: "DeepSeek 音声認識。",
+      ar: "التعرّف على الكلام عبر DeepSeek.",
+    },
+    version: "1.0.0",
+    minApiVersion: 1,
+    tags: ["online", "non_streaming"],
+    capabilities: ["batch", "backup_candidate"],
+    allowedDomains: ["api.deepseek.com"],
+    batchAudioFormat: "wav_16k_mono",
+    logRedaction: {
+      sensitiveHeaders: ["authorization"],
+      redactErrorBody: true,
+    },
+    configSchema: [
+      {
+        key: "apiKey",
+        type: "secret",
+        role: "credential",
+        required: true,
+        label: {
+          default: "DeepSeek ASR API Key",
+          "zh-CN": "DeepSeek ASR API Key",
+          "zh-TW": "DeepSeek ASR API Key",
+          ja: "DeepSeek ASR API キー",
+          ar: "مفتاح API لـ DeepSeek ASR",
+        },
+      },
+    ],
+  },
+
+  resolveAudioSpec(_ctx: AsrSessionContext): AudioSpecOverride {
+    return {
+      batchFormat: "wav_16k_mono",
+      compressedBatchFormat: "ogg_opus_16k",
+    };
+  },
+
+  async recognize(audio: AudioHandle, ctx: AsrSessionContext): Promise<BatchRecognizeResult> {
+    const apiKey = String(ctx.config.apiKey ?? "").trim();
+    if (!apiKey) {
+      return {
+        error: {
+          code: "MISSING_API_KEY",
+          message: "Please configure DeepSeek ASR API Key first",
+          retryable: false,
+        },
+      };
+    }
+
+    const response = await host.http.request({
+      url: ENDPOINT,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      multipart: [{ name: "file", audioHandle: audio }],
+    });
+
+    if (!response.ok) {
+      return {
+        error: {
+          code: response.status,
+          message: `HTTP ${response.status}`,
+          retryable: response.status === 429 || response.status >= 500,
+        },
+      };
+    }
+
+    const data = parseJson(response);
+    const businessError = handleBusinessError(response, data);
+    if (businessError) return businessError;
+    const text = data !== null && typeof data === "object" && !Array.isArray(data) &&
+        typeof (data as Record<string, unknown>).text === "string"
+      ? ((data as Record<string, unknown>).text as string).trim()
+      : "";
+    return { text };
+  },
+};
+
+export default plugin;
