@@ -8,21 +8,16 @@ const SEMVER_REGEX =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 const NATIVE_RESERVED_IDS = new Set([
-  "sensevoice",
-  "funasr_nano",
-  "qwen3_asr",
-  "parakeet",
-  "giga_am",
-  "firered_asr",
-  "x_asr",
   "siliconflow_free",
 ]);
 
 const DISPLAY_TAGS = new Set([
   "online",
+  "local",
   "recommended",
   "streaming",
   "non_streaming",
+  "pseudo_streaming",
   "custom",
   "chinese_dialect",
   "russian",
@@ -32,13 +27,32 @@ const DISPLAY_TAGS = new Set([
 const CAPABILITIES = new Set([
   "batch",
   "streaming",
+  "pseudo_streaming",
+  "local",
   "backup_candidate",
   "hotwords",
+  "precompiled_hotwords",
   "context_prompt",
   "language_hint",
   "voice_edit_native",
   "multi_profile",
 ]);
+
+const PLUGIN_RUNTIMES = new Set(["js", "local_sherpa"]);
+const LOCAL_SHERPA_ENGINES = new Set(["offline_sherpa", "x_asr_streaming"]);
+const SHERPA_FIELD_TARGETS = new Set(["family", "model", "recognizer"]);
+const SHERPA_SOURCE_KINDS = new Set(["file", "dir", "config", "const", "hotwords"]);
+const SHERPA_CASTS = new Set(["string", "int", "float", "boolean"]);
+const SHERPA_RUNTIME_CONFIG_KEYS = new Set([
+  "numThreads",
+  "keepAliveMinutes",
+  "preloadEnabled",
+  "pseudoStream",
+]);
+const SHA256_REGEX = /^[0-9a-f]{64}$/;
+const VARIANT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CLASS_NAME_REGEX = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const SAFE_SEGMENT_REGEX = /^[A-Za-z0-9._+-]+$/;
 
 const AUDIO_FORMATS = new Set([
   "pcm_16k_mono",
@@ -72,6 +86,19 @@ const FIELD_ROLES = new Set([
   "runtime_option",
 ]);
 
+const RECORDED_AUDIO_REPLAY_MODES = new Set([
+  "direct_file",
+  "replay_stream",
+  "mapped_fallback",
+  "unsupported",
+]);
+
+const RECORDED_AUDIO_REPLAY_DEFAULT_MODES = new Set([
+  "direct_file",
+  "replay_stream",
+  "unsupported",
+]);
+
 const DOMAIN_CHARS_REGEX = /^[a-z0-9.-]+$/;
 const DOMAIN_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const HEADER_NAME_REGEX = /^[a-z0-9!#$%&'*+\-.^_`|~]+$/;
@@ -102,6 +129,12 @@ export function validateManifest(manifest, label = "manifest") {
     if (value !== "asr") fail(`${root}.pluginType`, 'must be "asr"');
   }
 
+  let runtime = "js";
+  if ("runtime" in manifest) {
+    runtime = expectString(manifest.runtime, `${root}.runtime`);
+    if (!PLUGIN_RUNTIMES.has(runtime)) fail(`${root}.runtime`, 'must be "js" or "local_sherpa"');
+  }
+
   if ("legacyIds" in manifest) {
     const legacyIds = expectArray(manifest.legacyIds, `${root}.legacyIds`);
     const seen = new Set();
@@ -123,6 +156,25 @@ export function validateManifest(manifest, label = "manifest") {
   }
   if ("homepage" in manifest && typeof manifest.homepage !== "string") {
     fail(`${root}.homepage`, "must be a string");
+  }
+  if ("updateUrl" in manifest) {
+    const updateUrlPath = `${root}.updateUrl`;
+    const updateUrl = expectNonBlankString(manifest.updateUrl, updateUrlPath);
+    let parsedUpdateUrl;
+    try {
+      parsedUpdateUrl = new URL(updateUrl.trim());
+    } catch (_) {
+      fail(updateUrlPath, "must be a valid HTTPS plugin script URL without credentials or fragment");
+    }
+    if (parsedUpdateUrl.protocol !== "https:") {
+      fail(updateUrlPath, "must be a valid HTTPS plugin script URL without credentials or fragment");
+    }
+    if (parsedUpdateUrl.username !== "" || parsedUpdateUrl.password !== "") {
+      fail(updateUrlPath, "must be a valid HTTPS plugin script URL without credentials or fragment");
+    }
+    if (parsedUpdateUrl.hash !== "") {
+      fail(updateUrlPath, "must be a valid HTTPS plugin script URL without credentials or fragment");
+    }
   }
 
   const version = expectString(required(manifest, "version", `${root}.version`), `${root}.version`);
@@ -205,11 +257,475 @@ export function validateManifest(manifest, label = "manifest") {
   });
   rawFields.forEach(({ field, path }) => validateConfigField(field, path, keys));
 
+  if ("nativeVoiceEdit" in manifest) {
+    validateNativeVoiceEdit(manifest.nativeVoiceEdit, `${root}.nativeVoiceEdit`, keys, capabilitySet);
+  }
+  if ("recordedAudioReplay" in manifest) {
+    validateRecordedAudioReplay(
+      manifest.recordedAudioReplay,
+      `${root}.recordedAudioReplay`,
+      keys,
+      capabilitySet,
+    );
+  }
+  if ("hotwordSync" in manifest) {
+    validateHotwordSync(
+      manifest.hotwordSync,
+      `${root}.hotwordSync`,
+      keys,
+      capabilitySet,
+      runtime,
+    );
+  }
+
+  if ("localSherpa" in manifest) {
+    if (runtime !== "local_sherpa") {
+      fail(`${root}.localSherpa`, 'requires runtime "local_sherpa"');
+    }
+    validateLocalSherpa(manifest.localSherpa, `${root}.localSherpa`, keys);
+  } else if (runtime === "local_sherpa") {
+    fail(`${root}.localSherpa`, 'is required when runtime is "local_sherpa"');
+  }
+
   return {
     id,
     version,
+    runtime,
     capabilities: capabilitySet,
+    hasHotwordSync: Object.prototype.hasOwnProperty.call(manifest, "hotwordSync"),
   };
+}
+
+function validateLocalSherpa(value, path, configKeys) {
+  if (!isPlainObject(value)) fail(path, "must be a JSON object");
+
+  const enginePath = `${path}.engine`;
+  let engine = "offline_sherpa";
+  if ("engine" in value) {
+    engine = expectString(value.engine, enginePath);
+    if (!LOCAL_SHERPA_ENGINES.has(engine)) {
+      fail(enginePath, 'must be "offline_sherpa" or "x_asr_streaming"');
+    }
+  }
+  const requireOfflineFields = engine === "offline_sherpa";
+
+  expectNonBlankString(required(value, "family", `${path}.family`), `${path}.family`);
+
+  if (requireOfflineFields || "familyConfigClass" in value) {
+    const classPath = `${path}.familyConfigClass`;
+    const familyConfigClass = expectNonBlankString(
+      required(value, "familyConfigClass", classPath),
+      classPath,
+    );
+    if (!CLASS_NAME_REGEX.test(familyConfigClass)) {
+      fail(classPath, "must be a fully qualified Java class name");
+    }
+  }
+
+  if (requireOfflineFields || "modelConfigProperty" in value) {
+    const propsPath = `${path}.modelConfigProperty`;
+    const properties = expectArray(required(value, "modelConfigProperty", propsPath), propsPath);
+    if (properties.length === 0) fail(propsPath, "must contain at least one property name");
+    validateUniqueNonBlankStrings(properties, propsPath, "property name");
+  }
+
+  const storageRootPath = `${path}.storageRoot`;
+  const storageRoot = expectNonBlankString(required(value, "storageRoot", storageRootPath), storageRootPath);
+  if (storageRoot === "." || storageRoot === ".." || /[\\/:]/.test(storageRoot)) {
+    fail(storageRootPath, "must be a single safe directory name");
+  }
+  validateSafePath(storageRoot, storageRootPath, false);
+
+  if ("variantConfigKey" in value) {
+    expectNonBlankString(value.variantConfigKey, `${path}.variantConfigKey`);
+  }
+  if ("supportsPseudoStreaming" in value && typeof value.supportsPseudoStreaming !== "boolean") {
+    fail(`${path}.supportsPseudoStreaming`, "must be a boolean");
+  }
+  if ("supportsZipImport" in value && typeof value.supportsZipImport !== "boolean") {
+    fail(`${path}.supportsZipImport`, "must be a boolean");
+  }
+  if ("missingModelMessage" in value) {
+    validateLocalized(value.missingModelMessage, `${path}.missingModelMessage`, true);
+  }
+
+  if ("legacyCleanupPaths" in value) {
+    const cleanupPath = `${path}.legacyCleanupPaths`;
+    const paths = expectArray(value.legacyCleanupPaths, cleanupPath);
+    const seen = new Set();
+    paths.forEach((item, index) => {
+      const itemPath = `${cleanupPath}[${index}]`;
+      validateSafePath(item, itemPath, false);
+      if (seen.has(item)) fail(itemPath, "must be unique");
+      seen.add(item);
+    });
+  }
+
+  if ("runtimeConfigKeys" in value) {
+    const runtimeKeysPath = `${path}.runtimeConfigKeys`;
+    const runtimeKeys = value.runtimeConfigKeys;
+    if (!isPlainObject(runtimeKeys)) fail(runtimeKeysPath, "must be a JSON object");
+    for (const [key, raw] of Object.entries(runtimeKeys)) {
+      const keyPath = `${runtimeKeysPath}.${key}`;
+      if (!SHERPA_RUNTIME_CONFIG_KEYS.has(key)) fail(keyPath, "is not a supported runtime config key mapping");
+      const configKey = expectNonBlankString(raw, keyPath);
+      if (!configKeys.has(configKey)) {
+        fail(keyPath, `must reference a key declared in configSchema ('${configKey}')`);
+      }
+    }
+  }
+
+  if ("finalizeText" in value) {
+    const finalizePath = `${path}.finalizeText`;
+    const finalize = value.finalizeText;
+    if (!isPlainObject(finalize)) fail(finalizePath, "must be a JSON object");
+    if ("chineseItnConfigKey" in finalize) {
+      const configKey = expectNonBlankString(
+        finalize.chineseItnConfigKey,
+        `${finalizePath}.chineseItnConfigKey`,
+      );
+      if (!configKeys.has(configKey)) {
+        fail(`${finalizePath}.chineseItnConfigKey`, `must reference a key declared in configSchema ('${configKey}')`);
+      }
+    }
+    if ("offlinePunctuation" in finalize && typeof finalize.offlinePunctuation !== "boolean") {
+      fail(`${finalizePath}.offlinePunctuation`, "must be a boolean");
+    }
+  }
+
+  const variantsPath = `${path}.variants`;
+  const variants = expectArray(required(value, "variants", variantsPath), variantsPath);
+  if (variants.length === 0) fail(variantsPath, "must contain at least one variant");
+  const variantIds = new Set();
+  const variantSlotSets = [];
+  variants.forEach((variant, index) => {
+    const variantPath = `${variantsPath}[${index}]`;
+    if (!isPlainObject(variant)) fail(variantPath, "must be a JSON object");
+    const id = expectNonBlankString(required(variant, "id", `${variantPath}.id`), `${variantPath}.id`);
+    if (!VARIANT_ID_REGEX.test(id)) fail(`${variantPath}.id`, "must match the model variant id format");
+    if (variantIds.has(id)) fail(`${variantPath}.id`, "must be unique");
+    variantIds.add(id);
+    validateLocalized(required(variant, "label", `${variantPath}.label`), `${variantPath}.label`, true);
+    if ("subDir" in variant) {
+      validateSafePath(variant.subDir, `${variantPath}.subDir`, true);
+    }
+    if ("legacySubDirs" in variant) {
+      const legacyPath = `${variantPath}.legacySubDirs`;
+      const legacyDirs = expectArray(variant.legacySubDirs, legacyPath);
+      const seen = new Set();
+      legacyDirs.forEach((dir, dirIndex) => {
+        const dirPath = `${legacyPath}[${dirIndex}]`;
+        validateSafePath(dir, dirPath, true);
+        if (seen.has(dir)) fail(dirPath, "must be unique");
+        seen.add(dir);
+      });
+    }
+    const urlPath = `${variantPath}.downloadUrl`;
+    const downloadUrl = expectNonBlankString(required(variant, "downloadUrl", urlPath), urlPath);
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(downloadUrl);
+    } catch (_) {
+      fail(urlPath, "must be a valid URL");
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      fail(urlPath, "must use http or https");
+    }
+    if ("estimatedSizeMb" in variant) {
+      const size = variant.estimatedSizeMb;
+      if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) {
+        fail(`${variantPath}.estimatedSizeMb`, "must be a positive number");
+      }
+    }
+    if ("extraSherpaFields" in variant) {
+      validateExtraSherpaFields(variant.extraSherpaFields, `${variantPath}.extraSherpaFields`);
+    }
+    const filesPath = `${variantPath}.files`;
+    const files = expectArray(required(variant, "files", filesPath), filesPath);
+    if (files.length === 0) fail(filesPath, "must contain at least one file rule");
+    const slots = new Set();
+    files.forEach((file, fileIndex) => {
+      const filePath = `${filesPath}[${fileIndex}]`;
+      if (!isPlainObject(file)) fail(filePath, "must be a JSON object");
+      const slot = expectNonBlankString(required(file, "slot", `${filePath}.slot`), `${filePath}.slot`);
+      if (slots.has(slot)) fail(`${filePath}.slot`, "must be unique within the variant");
+      slots.add(slot);
+      validateFileName(required(file, "fileName", `${filePath}.fileName`), `${filePath}.fileName`);
+      if ("altFileNames" in file) {
+        const altPath = `${filePath}.altFileNames`;
+        const altNames = expectArray(file.altFileNames, altPath);
+        const seenAlt = new Set();
+        altNames.forEach((name, altIndex) => {
+          const namePath = `${altPath}[${altIndex}]`;
+          validateFileName(name, namePath);
+          if (seenAlt.has(name)) fail(namePath, "must be unique");
+          seenAlt.add(name);
+        });
+      }
+      let hasConstraint = false;
+      if ("sizeBytes" in file) {
+        hasConstraint = true;
+        if (expectInt(file.sizeBytes, `${filePath}.sizeBytes`) <= 0) {
+          fail(`${filePath}.sizeBytes`, "must be greater than 0");
+        }
+      }
+      if ("minBytes" in file) {
+        hasConstraint = true;
+        if (expectInt(file.minBytes, `${filePath}.minBytes`) <= 0) {
+          fail(`${filePath}.minBytes`, "must be greater than 0");
+        }
+      }
+      if ("sha256" in file) {
+        hasConstraint = true;
+        const digest = expectString(file.sha256, `${filePath}.sha256`);
+        if (!SHA256_REGEX.test(digest)) {
+          fail(`${filePath}.sha256`, "must be lowercase 64-character SHA-256 hex");
+        }
+      }
+      if (!hasConstraint) {
+        fail(filePath, "must declare sizeBytes, minBytes, or sha256");
+      }
+    });
+    variantSlotSets.push(slots);
+  });
+
+  if ("variantAliases" in value) {
+    const aliasesPath = `${path}.variantAliases`;
+    const aliases = value.variantAliases;
+    if (!isPlainObject(aliases)) fail(aliasesPath, "must be a JSON object");
+    for (const [alias, target] of Object.entries(aliases)) {
+      const aliasPath = `${aliasesPath}.${alias}`;
+      if (alias.trim().length === 0) fail(aliasesPath, "alias keys must not be blank");
+      const targetId = expectNonBlankString(target, aliasPath);
+      if (!variantIds.has(targetId)) {
+        fail(aliasPath, `must reference a declared variant id ('${targetId}')`);
+      }
+    }
+  }
+
+  const bindingsPath = `${path}.bindings`;
+  let bindings = [];
+  if (requireOfflineFields) {
+    bindings = expectArray(required(value, "bindings", bindingsPath), bindingsPath);
+  } else if ("bindings" in value) {
+    bindings = expectArray(value.bindings, bindingsPath);
+  }
+  bindings.forEach((binding, index) => {
+    const bindingPath = `${bindingsPath}[${index}]`;
+    if (!isPlainObject(binding)) fail(bindingPath, "must be a JSON object");
+    const targetPath = `${bindingPath}.target`;
+    const target = expectNonBlankString(required(binding, "target", targetPath), targetPath);
+    if (!SHERPA_FIELD_TARGETS.has(target)) fail(targetPath, "is not a supported sherpa field target");
+    const fieldsPath = `${bindingPath}.fields`;
+    const fields = expectArray(required(binding, "fields", fieldsPath), fieldsPath);
+    if (fields.length === 0) fail(fieldsPath, "must contain at least one field name");
+    validateUniqueNonBlankStrings(fields, fieldsPath, "field name");
+
+    const sourcePath = `${bindingPath}.source`;
+    const source = required(binding, "source", sourcePath);
+    if (!isPlainObject(source)) fail(sourcePath, "must be a JSON object");
+    const kindPath = `${sourcePath}.kind`;
+    const kind = expectNonBlankString(required(source, "kind", kindPath), kindPath);
+    if (!SHERPA_SOURCE_KINDS.has(kind)) fail(kindPath, "is not a supported sherpa binding source kind");
+    let referencedSlot = null;
+    if (kind === "file") {
+      referencedSlot = expectNonBlankString(required(source, "slot", `${sourcePath}.slot`), `${sourcePath}.slot`);
+    } else if (kind === "dir") {
+      if ("slot" in source) {
+        referencedSlot = expectNonBlankString(source.slot, `${sourcePath}.slot`);
+      }
+      if ("relativePath" in source) {
+        validateSafePath(source.relativePath, `${sourcePath}.relativePath`, true);
+      }
+    } else if (kind === "config") {
+      const keyPath = `${sourcePath}.key`;
+      const configKey = expectNonBlankString(required(source, "key", keyPath), keyPath);
+      if (!configKeys.has(configKey)) {
+        fail(keyPath, `must reference a key declared in configSchema ('${configKey}')`);
+      }
+    } else if (kind === "const") {
+      const constPath = `${sourcePath}.value`;
+      const constValue = required(source, "value", constPath);
+      if (
+        !(
+          typeof constValue === "string" ||
+          typeof constValue === "boolean" ||
+          (typeof constValue === "number" && Number.isFinite(constValue))
+        )
+      ) {
+        fail(constPath, "must be a string, number, or boolean");
+      }
+    }
+    if ("cast" in binding) {
+      const cast = binding.cast;
+      if (typeof cast !== "string" || !SHERPA_CASTS.has(cast)) {
+        fail(`${bindingPath}.cast`, "is not a supported cast");
+      }
+    }
+    if ("omitIfBlank" in binding && typeof binding.omitIfBlank !== "boolean") {
+      fail(`${bindingPath}.omitIfBlank`, "must be a boolean");
+    }
+    if (referencedSlot !== null) {
+      variantSlotSets.forEach((slots, variantIndex) => {
+        if (!slots.has(referencedSlot)) {
+          fail(
+            `${bindingPath}.source`,
+            `references file slot '${referencedSlot}' missing from ${variantsPath}[${variantIndex}].files`,
+          );
+        }
+      });
+    }
+  });
+}
+
+function validateExtraSherpaFields(value, path) {
+  if (!isPlainObject(value)) fail(path, "must be a JSON object");
+  for (const [key, raw] of Object.entries(value)) {
+    if (key.trim().length === 0) fail(path, "field names must not be blank");
+    if (
+      !(
+        typeof raw === "string" ||
+        typeof raw === "boolean" ||
+        (typeof raw === "number" && Number.isFinite(raw))
+      )
+    ) {
+      fail(`${path}.${key}`, "must be a string, number, or boolean");
+    }
+  }
+}
+
+function validateUniqueNonBlankStrings(values, path, label) {
+  const seen = new Set();
+  values.forEach((item, index) => {
+    const itemPath = `${path}[${index}]`;
+    const text = expectNonBlankString(item, itemPath);
+    if (seen.has(text)) fail(itemPath, `must be a unique ${label}`);
+    seen.add(text);
+  });
+}
+
+function validateFileName(value, path) {
+  const text = expectNonBlankString(value, path);
+  if (text === "." || text === ".." || /[\\/]/.test(text)) {
+    fail(path, "must be a file name without path separators");
+  }
+}
+
+function validateSafePath(value, path, allowDot) {
+  const text = expectNonBlankString(value, path);
+  if (allowDot && text === ".") return;
+  if (text.startsWith("/") || text.includes("\\") || text.includes(":") || /[\u0000-\u001f]/.test(text)) {
+    fail(path, "must be a safe relative path");
+  }
+  const parts = text.split("/");
+  if (parts.some((part) => part.length === 0 || part === "." || part === "..")) {
+    fail(path, "must be a safe relative path");
+  }
+  if (parts.some((part) => !SAFE_SEGMENT_REGEX.test(part))) {
+    fail(path, "contains unsupported path characters");
+  }
+}
+
+function validateNativeVoiceEdit(value, path, allKeys, capabilitySet) {
+  if (!isPlainObject(value)) fail(path, "must be a JSON object");
+  if (!capabilitySet.has("voice_edit_native")) {
+    fail(path, 'requires capability "voice_edit_native"');
+  }
+  if ("when" in value) {
+    validateConditionBranches(value.when, `${path}.when`, allKeys);
+  }
+  if ("maxSourceBytes" in value) {
+    const maxSourceBytes = expectInt(value.maxSourceBytes, `${path}.maxSourceBytes`);
+    if (maxSourceBytes <= 0) {
+      fail(`${path}.maxSourceBytes`, "must be a positive integer");
+    }
+  }
+}
+
+function validateHotwordSync(value, path, allKeys, capabilitySet, runtime) {
+  if (runtime !== "js") fail(path, 'is only supported when runtime is "js"');
+  if (!capabilitySet.has("precompiled_hotwords")) {
+    fail(path, 'requires capability "precompiled_hotwords"');
+  }
+  if (!isPlainObject(value)) fail(path, "must be a JSON object");
+  const scopePath = `${path}.scopeConfigKeys`;
+  const scopeConfigKeys = expectArray(required(value, "scopeConfigKeys", scopePath), scopePath);
+  if (scopeConfigKeys.length === 0) fail(scopePath, "must not be empty");
+  const seen = new Set();
+  scopeConfigKeys.forEach((item, index) => {
+    const itemPath = `${scopePath}[${index}]`;
+    const key = expectNonBlankString(item, itemPath);
+    if (!allKeys.has(key)) {
+      fail(itemPath, "must reference a key declared in configSchema");
+    }
+    if (seen.has(key)) fail(itemPath, "must not contain duplicate keys");
+    seen.add(key);
+  });
+  if ("maxWords" in value) {
+    const maxWords = expectInt(value.maxWords, `${path}.maxWords`);
+    if (maxWords <= 0) fail(`${path}.maxWords`, "must be greater than 0");
+  }
+  if ("when" in value) {
+    validateConditionBranches(value.when, `${path}.when`, allKeys);
+  }
+}
+
+function validateRecordedAudioReplay(value, path, allKeys, capabilitySet) {
+  if (!isPlainObject(value)) fail(path, "must be a JSON object");
+  if ("defaultMode" in value) {
+    const mode = expectString(value.defaultMode, `${path}.defaultMode`);
+    if (!RECORDED_AUDIO_REPLAY_DEFAULT_MODES.has(mode)) {
+      fail(`${path}.defaultMode`, 'must be "direct_file", "replay_stream", or "unsupported"');
+    }
+    if (mode === "replay_stream" && !capabilitySet.has("streaming")) {
+      fail(`${path}.defaultMode`, 'requires capability "streaming" for "replay_stream"');
+    }
+  }
+  if ("defaultNotice" in value) {
+    validateLocalized(value.defaultNotice, `${path}.defaultNotice`, false);
+  }
+  if ("rules" in value) {
+    const rules = expectArray(value.rules, `${path}.rules`);
+    rules.forEach((rule, index) => {
+      const rulePath = `${path}.rules[${index}]`;
+      if (!isPlainObject(rule)) fail(rulePath, "must be a JSON object");
+      const mode = expectString(required(rule, "mode", `${rulePath}.mode`), `${rulePath}.mode`);
+      if (!RECORDED_AUDIO_REPLAY_MODES.has(mode)) {
+        fail(
+          `${rulePath}.mode`,
+          'must be "direct_file", "replay_stream", "mapped_fallback", or "unsupported"',
+        );
+      }
+      if ("when" in rule) {
+        validateConditionBranches(rule.when, `${rulePath}.when`, allKeys);
+      }
+      if ("fallbackModel" in rule) {
+        if (mode !== "mapped_fallback") {
+          fail(`${rulePath}.fallbackModel`, 'is only allowed when mode is "mapped_fallback"');
+        }
+        expectNonBlankString(rule.fallbackModel, `${rulePath}.fallbackModel`);
+      } else if (mode === "mapped_fallback") {
+        fail(`${rulePath}.fallbackModel`, 'is required when mode is "mapped_fallback"');
+      }
+      if ("fallbackModelLabel" in rule) {
+        validateLocalized(rule.fallbackModelLabel, `${rulePath}.fallbackModelLabel`, false);
+      }
+      if ("notice" in rule) {
+        validateLocalized(rule.notice, `${rulePath}.notice`, false);
+      }
+      if (mode === "replay_stream" && !capabilitySet.has("streaming")) {
+        fail(`${rulePath}.mode`, 'requires capability "streaming" for "replay_stream"');
+      }
+    });
+  }
+}
+
+function validateConditionBranches(value, path, allKeys) {
+  if (Array.isArray(value)) {
+    value.forEach((condition, index) => validateCondition(condition, `${path}[${index}]`, allKeys));
+  } else {
+    validateCondition(value, path, allKeys);
+  }
 }
 
 function validateLogRedaction(value, path) {
@@ -323,7 +839,7 @@ function validateConfigField(field, path, allKeys) {
     validateLocalized(required(explainer, "offDesc", `${explainerPath}.offDesc`), `${explainerPath}.offDesc`, true);
     validateLocalized(required(explainer, "onDesc", `${explainerPath}.onDesc`), `${explainerPath}.onDesc`, true);
   }
-  if ("url" in field) expectString(field.url, `${path}.url`, true);
+  if ("url" in field) validateLocalized(field.url, `${path}.url`, false);
 
   if ("visibleWhen" in field) {
     const branches = field.visibleWhen;

@@ -187,36 +187,69 @@ async function buildPlugin({ name, entryPath }) {
   if (plugin === null || (typeof plugin !== "object" && typeof plugin !== "function")) {
     throw new Error(`Plugin '${name}' must default-export the plugin object`);
   }
-  for (const hook of ["recognize", "createStreamSession", "prepare", "resolveMode", "resolveAudioSpec"]) {
-    if (plugin[hook] !== undefined && typeof plugin[hook] !== "function") {
-      throw new Error(`Plugin '${name}' hook '${hook}' must be a function when present`);
-    }
-  }
   const manifest = plugin.manifest;
   const info = validateManifest(toPureJson(manifest, `${name}.manifest`), `${name}.manifest`);
   if (info.id !== name) {
     throw new Error(`Plugin directory '${name}' does not match manifest.id '${info.id}'`);
   }
-  const hasRecognize = typeof plugin.recognize === "function";
-  const hasCreateStreamSession = typeof plugin.createStreamSession === "function";
-  const declaresBatch = info.capabilities.has("batch");
-  const declaresStreaming = info.capabilities.has("streaming");
-  if (declaresBatch !== hasRecognize) {
-    throw new Error(
-      declaresBatch
-        ? `Plugin '${name}' declares 'batch' but does not export recognize()`
-        : `Plugin '${name}' exports recognize() without declaring the 'batch' capability`,
-    );
-  }
-  if (declaresStreaming !== hasCreateStreamSession) {
-    throw new Error(
-      declaresStreaming
-        ? `Plugin '${name}' declares 'streaming' but does not export createStreamSession()`
-        : `Plugin '${name}' exports createStreamSession() without declaring the 'streaming' capability`,
-    );
-  }
-  if (!hasRecognize && !hasCreateStreamSession) {
-    throw new Error(`Plugin '${name}' must export recognize() or createStreamSession()`);
+  if (info.runtime === "local_sherpa") {
+    for (const hook of ["buildSherpaConfig", "postProcessText"]) {
+      if (plugin[hook] !== undefined && typeof plugin[hook] !== "function") {
+        throw new Error(`Plugin '${name}' hook '${hook}' must be a function when present`);
+      }
+    }
+    for (const hook of [
+      "recognize",
+      "createStreamSession",
+      "prepare",
+      "resolveMode",
+      "resolveAudioSpec",
+      "syncHotwords",
+    ]) {
+      if (plugin[hook] !== undefined) {
+        throw new Error(
+          `Plugin '${name}' uses runtime 'local_sherpa' and must not export online hook '${hook}'`,
+        );
+      }
+    }
+  } else {
+    for (const hook of [
+      "recognize",
+      "createStreamSession",
+      "prepare",
+      "resolveMode",
+      "resolveAudioSpec",
+      "syncHotwords",
+    ]) {
+      if (plugin[hook] !== undefined && typeof plugin[hook] !== "function") {
+        throw new Error(`Plugin '${name}' hook '${hook}' must be a function when present`);
+      }
+    }
+    const hasRecognize = typeof plugin.recognize === "function";
+    const hasCreateStreamSession = typeof plugin.createStreamSession === "function";
+    const hasSyncHotwords = typeof plugin.syncHotwords === "function";
+    const declaresBatch = info.capabilities.has("batch");
+    const declaresStreaming = info.capabilities.has("streaming");
+    if (declaresBatch !== hasRecognize) {
+      throw new Error(
+        declaresBatch
+          ? `Plugin '${name}' declares 'batch' but does not export recognize()`
+          : `Plugin '${name}' exports recognize() without declaring the 'batch' capability`,
+      );
+    }
+    if (declaresStreaming !== hasCreateStreamSession) {
+      throw new Error(
+        declaresStreaming
+          ? `Plugin '${name}' declares 'streaming' but does not export createStreamSession()`
+          : `Plugin '${name}' exports createStreamSession() without declaring the 'streaming' capability`,
+      );
+    }
+    if (!hasRecognize && !hasCreateStreamSession) {
+      throw new Error(`Plugin '${name}' must export recognize() or createStreamSession()`);
+    }
+    if (info.hasHotwordSync && !hasSyncHotwords) {
+      throw new Error(`Plugin '${name}' declares hotwordSync but does not export syncHotwords()`);
+    }
   }
 
   const manifestJson = Buffer.from(`${JSON.stringify(toPureJson(manifest, `${name}.manifest`), null, 2)}\n`, "utf8");
@@ -348,7 +381,11 @@ async function main() {
   console.log(`dist/local-index.json now lists ${sortedEntries.length} plugin(s)`);
 }
 
-main().catch((error) => {
-  console.error(`build-plugins: ${error?.message || error}`);
-  process.exitCode = 1;
-});
+export { buildPlugin, sha256, toPureJson, writeAtomic };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`build-plugins: ${error?.message || error}`);
+    process.exitCode = 1;
+  });
+}
