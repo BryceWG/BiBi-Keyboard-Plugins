@@ -41,6 +41,34 @@ function isAudioUnderstandingModel(model: string): boolean {
     (model.startsWith(MODEL_AUDIO_UNDERSTANDING) && !lower.endsWith("-asr"));
 }
 
+function dedupeHotwordTerms(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  return terms;
+}
+
+function buildPromptWithContext(basePrompt: string, ctx: AsrSessionContext): string {
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  const terms = dedupeHotwordTerms(ctx);
+  if (contextText.length === 0 && terms.length === 0) return basePrompt;
+  let result = basePrompt;
+  if (contextText.length > 0) {
+    result += `\n\n## 场景/上下文信息\n${contextText}`;
+  }
+  if (terms.length > 0) {
+    result += `\n\n## 关注名词/术语/热词\n${terms.join("、")}`;
+  }
+  return result;
+}
+
 function parseJson(response: HttpResponse): unknown {
   try {
     return response.json();
@@ -91,10 +119,12 @@ const plugin: AsrPlugin = {
       ja: "小米 MiMo 音声認識（MiMo ASR）。",
       ar: "التعرّف على الكلام عبر Xiaomi MiMo (MiMo ASR).",
     },
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "non_streaming", "custom"],
-    capabilities: ["batch", "backup_candidate"],
+    // hotwords/context_prompt are consumed only by the mimo-v2.5 audio-understanding path.
+    // The default mimo-v2.5-asr endpoint supports only input_audio messages + asr_options.language.
+    capabilities: ["batch", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: [
       "api.xiaomimimo.com",
       "token-plan-cn.xiaomimimo.com",
@@ -319,6 +349,23 @@ const plugin: AsrPlugin = {
           ar: "موجّه النظام (v2.5 فقط)",
         },
       },
+      {
+        key: "mimo_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#mimo-xiaomi",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#mimo-xiaomi",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#mimo-xiaomi",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#mimo-xiaomi",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -377,7 +424,7 @@ const plugin: AsrPlugin = {
     }
     const messages: Array<Record<string, unknown>> = [];
     if (isAuModel && prompt.length > 0) {
-      messages.push({ role: "system", content: prompt });
+      messages.push({ role: "system", content: buildPromptWithContext(prompt, ctx) });
     }
     messages.push({ role: "user", content });
 
@@ -391,6 +438,8 @@ const plugin: AsrPlugin = {
         body.thinking = { type: "disabled" };
       }
     } else {
+      // mimo-v2.5-asr accepts only user input_audio messages and asr_options.language.
+      // Do not send prompt/hotwords/contextPrompt fields here to avoid HTTP 400 errors.
       body.asr_options = { language };
     }
 

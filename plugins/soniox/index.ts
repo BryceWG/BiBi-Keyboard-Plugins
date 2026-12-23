@@ -180,14 +180,29 @@ function resolveEndpointSensitivityLevel(ctx: AsrSessionContext): number {
   );
 }
 
-function appendLanguageOptions(
-  target: Record<string, unknown>,
-  languages: string[],
-  strict: boolean,
-): void {
-  if (languages.length === 0) return;
-  target.language_hints = languages;
-  if (strict) target.language_hints_strict = true;
+function appendRecognitionHints(target: Record<string, unknown>, ctx: AsrSessionContext): void {
+  const languages = resolveLanguages(ctx);
+  if (languages.length > 0) {
+    target.language_hints = languages;
+    if (ctx.config.languageHintsStrict === true) target.language_hints_strict = true;
+  }
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  if (contextText.length > 0 || terms.length > 0) {
+    const context: Record<string, unknown> = {};
+    if (contextText.length > 0) context.text = contextText;
+    if (terms.length > 0) context.terms = terms;
+    target.context = context;
+  }
 }
 
 function parseTranscriptText(data: unknown): string {
@@ -216,7 +231,7 @@ function buildStreamConfig(ctx: AsrSessionContext): Record<string, unknown> {
     config.endpoint_sensitivity = (DEFAULT_ENDPOINT_SENSITIVITY_LEVEL - level) /
       DEFAULT_ENDPOINT_SENSITIVITY_LEVEL;
   }
-  appendLanguageOptions(config, resolveLanguages(ctx), ctx.config.languageHintsStrict === true);
+  appendRecognitionHints(config, ctx);
   return config;
 }
 
@@ -257,10 +272,10 @@ const plugin: AsrPlugin = {
       "Soniox 音声認識（非同期バッチとリアルタイムストリーミング）。",
       "التعرّف على الكلام عبر Soniox (دفعة غير متزامنة وبث فوري).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming", "accurate"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
+    capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: ["api.soniox.com", "stt-rt.soniox.com"],
     batchAudioFormat: "wav_16k_mono",
     streamSampleRate: 16000,
@@ -384,6 +399,23 @@ const plugin: AsrPlugin = {
           ),
         },
       },
+      {
+        key: "soniox_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#soniox",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#soniox",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#soniox",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#soniox",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -451,11 +483,7 @@ const plugin: AsrPlugin = {
       model: BATCH_MODEL,
       enable_language_identification: true,
     };
-    appendLanguageOptions(
-      createBody,
-      resolveLanguages(ctx),
-      ctx.config.languageHintsStrict === true,
-    );
+    appendRecognitionHints(createBody, ctx);
     const createResponse = await host.http.request({
       url: TRANSCRIPTIONS_ENDPOINT,
       method: "POST",

@@ -82,6 +82,23 @@ const plugin: AsrPlugin = {
           ar: "مفتاح API لـ DeepSeek ASR",
         },
       },
+      {
+        key: "deepseek_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#deepseek-asr",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#deepseek-asr",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#deepseek-asr",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#deepseek-asr",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 

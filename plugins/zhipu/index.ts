@@ -25,10 +25,10 @@ const plugin: AsrPlugin = {
       ja: "智譜 GLM 音声認識（glm-asr-2512）。",
       ar: "التعرّف على الكلام عبر Zhipu GLM (glm-asr-2512).",
     },
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "non_streaming", "chinese_dialect"],
-    capabilities: ["batch", "backup_candidate"],
+    capabilities: ["batch", "backup_candidate", "hotwords"],
     allowedDomains: ["open.bigmodel.cn"],
     batchAudioFormat: "wav_16k_mono",
     logRedaction: {
@@ -113,6 +113,23 @@ const plugin: AsrPlugin = {
           ar: "قدّم النص السابق كسياق للتسجيلات الطويلة. يُفضّل أقل من 8000 حرف.",
         },
       },
+      {
+        key: "zhipu_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#zhipu-glm",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#zhipu-glm",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#zhipu-glm",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#zhipu-glm",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -144,6 +161,19 @@ const plugin: AsrPlugin = {
     ];
     if (prompt.length > 0) {
       parts.push({ name: "prompt", value: prompt });
+    }
+    const seen = new Set<string>();
+    const hotwords: string[] = [];
+    for (const { word } of ctx.hotwords.slice(0, 100)) {
+      const term = word.trim();
+      if (!term) continue;
+      const key = term.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hotwords.push(term);
+    }
+    if (hotwords.length > 0) {
+      parts.push({ name: "hotwords", value: JSON.stringify(hotwords) });
     }
 
     const response = await host.http.request({

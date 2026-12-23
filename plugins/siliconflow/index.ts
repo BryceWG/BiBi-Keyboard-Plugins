@@ -46,6 +46,34 @@ function defaultOmniPrompt(appLocale: string): string {
   return OMNI_PROMPT_DEFAULTS.en;
 }
 
+function dedupeHotwordTerms(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  return terms;
+}
+
+function buildPromptWithContext(basePrompt: string, ctx: AsrSessionContext): string {
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  const terms = dedupeHotwordTerms(ctx);
+  if (contextText.length === 0 && terms.length === 0) return basePrompt;
+  let result = basePrompt;
+  if (contextText.length > 0) {
+    result += `\n\n## 场景/上下文信息\n${contextText}`;
+  }
+  if (terms.length > 0) {
+    result += `\n\n## 关注名词/术语/热词\n${terms.join("、")}`;
+  }
+  return result;
+}
+
 function parseJson(response: HttpResponse): unknown {
   try {
     return response.json();
@@ -127,10 +155,12 @@ const plugin: AsrPlugin = {
       ja: "SiliconFlow 音声認識（独自のAPIキーを使用）。",
       ar: "التعرّف على الكلام عبر SiliconFlow باستخدام مفتاح API خاص بك.",
     },
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "non_streaming", "custom"],
-    capabilities: ["batch", "backup_candidate"],
+    // hotwords/context_prompt are supported by the Omni chat-completions models only;
+    // the OpenAI-compatible /v1/audio/transcriptions endpoint accepts only model and file.
+    capabilities: ["batch", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: ["api.siliconflow.cn"],
     batchAudioFormat: "wav_16k_mono",
     logRedaction: {
@@ -180,6 +210,23 @@ const plugin: AsrPlugin = {
           ar: "موجّه النسخ النصي متعدد الوسائط (اختياري)",
         },
       },
+      {
+        key: "sf_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#siliconflow",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#硅基流动-siliconflow",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#硅基流动-siliconflow",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#硅基流动-siliconflow",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -215,7 +262,8 @@ const plugin: AsrPlugin = {
     if (model.startsWith(OMNI_MODEL_PREFIX)) {
       const audioData = host.crypto.base64Encode(audio);
       const rawPrompt = String(ctx.config.omniPrompt ?? "");
-      const prompt = rawPrompt.trim().length > 0 ? rawPrompt : defaultOmniPrompt(ctx.appLocale);
+      const basePrompt = rawPrompt.trim().length > 0 ? rawPrompt : defaultOmniPrompt(ctx.appLocale);
+      const prompt = buildPromptWithContext(basePrompt, ctx);
       const response = await host.http.request({
         url: CHAT_COMPLETIONS_ENDPOINT,
         method: "POST",
@@ -259,6 +307,9 @@ const plugin: AsrPlugin = {
       return { text: parseChatText(data) };
     }
 
+    // The SiliconFlow transcriptions endpoint only defines multipart `model` and `file`.
+    // Do not append prompt/hotwords here (server rejects unsupported fields with HTTP 400);
+    // host hotwords/contextPrompt are applied on the Omni chat-completions path above.
     const response = await host.http.request({
       url: TRANSCRIPTIONS_ENDPOINT,
       method: "POST",

@@ -460,13 +460,41 @@ function audioFormatPayload(audio: AudioHandle): {
   }
 }
 
-function buildRequestOptions(ddcEnabled: boolean): Record<string, unknown> {
-  return {
+function buildRequestOptions(
+  ddcEnabled: boolean,
+  ctx: AsrSessionContext,
+  includeHotwords: boolean,
+): Record<string, unknown> {
+  const request: Record<string, unknown> = {
     model_name: "bigmodel",
     enable_itn: true,
     enable_punc: true,
     enable_ddc: ddcEnabled,
   };
+  if (!includeHotwords) return request;
+  const seen = new Set<string>();
+  const words: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    words.push(term);
+  }
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  if (words.length > 0 || contextText.length > 0) {
+    const payload: Record<string, unknown> = {};
+    if (words.length > 0) {
+      payload.hotwords = words.map((word) => ({ word }));
+    }
+    if (contextText.length > 0) {
+      payload.context_type = "dialog_ctx";
+      payload.context_data = [{ text: contextText }];
+    }
+    request.corpus = { context: JSON.stringify(payload) };
+  }
+  return request;
 }
 
 function buildFlashAudioPayload(base64Audio: string, audio: AudioHandle): Record<string, unknown> {
@@ -511,7 +539,7 @@ async function recognizeTurboFile(
   const body = {
     user: { uid: creds.appKey },
     audio: buildFlashAudioPayload(base64Audio, audio),
-    request: buildRequestOptions(ddcEnabled),
+    request: buildRequestOptions(ddcEnabled, ctx, true),
   };
   const requestId = host.crypto.uuid();
   const headers = buildFileHeaders(creds, model.resourceId, requestId);
@@ -546,7 +574,7 @@ async function recognizeStandardFile(
   const submitBody = {
     user: { uid: creds.appKey },
     audio: buildStandardAudioPayload(base64Audio, audio, language),
-    request: buildRequestOptions(ddcEnabled),
+    request: buildRequestOptions(ddcEnabled, ctx, false),
   };
   const submitHeaders = buildFileHeaders(creds, model.resourceId, requestId);
   let submitResponse: HttpResponse;
@@ -603,6 +631,7 @@ function buildFullClientRequestJson(
   nonstreamEnabled: boolean,
   vadEnabled: boolean,
   language: string,
+  ctx: AsrSessionContext,
 ): string {
   const audio: Record<string, unknown> = {
     format: "pcm",
@@ -613,12 +642,7 @@ function buildFullClientRequestJson(
   if (language.length > 0) {
     audio.language = language;
   }
-  const request: Record<string, unknown> = {
-    model_name: "bigmodel",
-    enable_itn: true,
-    enable_punc: true,
-    enable_ddc: ddcEnabled,
-  };
+  const request = buildRequestOptions(ddcEnabled, ctx, true);
   if (nonstreamEnabled) {
     request.enable_nonstream = true;
   }
@@ -881,6 +905,7 @@ function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): St
         nonstreamEnabled,
         vadEnabled,
         language,
+        ctx,
       );
       const connectId = host.crypto.uuid();
       connecting = true;
@@ -1334,6 +1359,23 @@ const configSchema: ConfigFieldSpec[] = [
       "لغة التعرّف",
     ),
   },
+  {
+    key: "volc_get_key_guide",
+    type: "action_link",
+    url: {
+      default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#volcengine",
+      "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#火山引擎-volcengine",
+      "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#火山引擎-volcengine",
+      zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#火山引擎-volcengine",
+    },
+    label: {
+      default: "View Configuration Guide",
+      "zh-CN": "去查看配置教程",
+      "zh-TW": "去查看配置教學",
+      ja: "設定ガイドを表示",
+      ar: "عرض دليل الإعداد",
+    },
+  },
 ];
 
 const plugin: AsrPlugin = {
@@ -1347,16 +1389,63 @@ const plugin: AsrPlugin = {
       "Volcano Engine / Doubao 音声認識（ストリーミング WebSocket、標準ファイルの送信/照会、高速ファイル認識）。",
       "التعرّف على الكلام عبر Volcano Engine / Doubao (بث WebSocket، وإرسال/استعلام الملفات القياسي، وتعرّف الملفات السريع).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "recommended", "streaming", "non_streaming", "chinese_dialect", "accurate"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
+    capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: ["openspeech.bytedance.com"],
     batchAudioFormat: "wav_16k_mono",
     streamSampleRate: SAMPLE_RATE,
     streamFrameMs: 200,
     logRedaction: {
       sensitiveHeaders: ["x-api-key", "x-api-access-key", "x-api-app-key"],
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: { field: "model", in: ["", "doubao_streaming_v2"] },
+          mode: "mapped_fallback",
+          fallbackModel: "doubao_file_v2",
+          fallbackModelLabel: localized(
+            "Doubao standard file recognition 2.0",
+            "豆包普通文件识别 2.0",
+            "豆包普通檔案辨識 2.0",
+            "Doubao標準ファイル認識 2.0",
+            "تعرّف ملفات Doubao القياسي 2.0",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Doubao standard file recognition 2.0”",
+            "录音重识别回退：支持，将使用“豆包普通文件识别 2.0”",
+            "錄音重新辨識回退：支援，將使用「豆包普通檔案辨識 2.0」",
+            "録音の再認識フォールバック：対応済み。「Doubao標準ファイル認識 2.0」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “تعرّف ملفات Doubao القياسي 2.0”",
+          ),
+        },
+        {
+          when: { field: "model", equals: "doubao_streaming_v1" },
+          mode: "mapped_fallback",
+          fallbackModel: "doubao_file_turbo_v1",
+          fallbackModelLabel: localized(
+            "Doubao turbo file recognition 1.0",
+            "豆包极速文件识别 1.0",
+            "豆包極速檔案辨識 1.0",
+            "Doubao高速ファイル認識 1.0",
+            "تعرّف ملفات Doubao السريع 1.0",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Doubao turbo file recognition 1.0”",
+            "录音重识别回退：支持，将使用“豆包极速文件识别 1.0”",
+            "錄音重新辨識回退：支援，將使用「豆包極速檔案辨識 1.0」",
+            "録音の再認識フォールバック：対応済み。「Doubao高速ファイル認識 1.0」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “تعرّف ملفات Doubao السريع 1.0”",
+          ),
+        },
+        {
+          when: { field: "model", in: ["doubao_file_v2", "doubao_file_v1", "doubao_file_turbo_v1"] },
+          mode: "direct_file",
+        },
+      ],
+      defaultMode: "unsupported",
     },
     configSchema,
   },

@@ -266,6 +266,38 @@ function resolvePrompt(ctx: AsrSessionContext): string {
   return String(ctx.config.prompt ?? "").trim();
 }
 
+function dedupeHotwordTerms(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  return terms;
+}
+
+// Unified host context/hotword merger for Realtime, Completions, and batch requests.
+// `usePrompt` only controls the user's base prompt; non-empty context/hotwords are always appended.
+function buildPromptWithContext(basePrompt: string, ctx: AsrSessionContext): string {
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  const terms = dedupeHotwordTerms(ctx);
+  const parts: string[] = [];
+  const trimmedBase = basePrompt.trim();
+  if (trimmedBase.length > 0) parts.push(trimmedBase);
+  if (contextText.length > 0) {
+    const truncated = contextText.length > 200 ? `${contextText.slice(0, 200)}...` : contextText;
+    parts.push(`上下文:${truncated}`);
+  }
+  if (terms.length > 0) {
+    parts.push(`热词:${terms.slice(0, 10).join("、")}`);
+  }
+  return parts.join("\n");
+}
+
 function resolveUsePrompt(ctx: AsrSessionContext): boolean {
   return ctx.config.usePrompt === true;
 }
@@ -437,7 +469,7 @@ function buildSessionUpdate(ctx: AsrSessionContext, sampleRate: number): string 
   const transcription: Record<string, unknown> = {
     model: resolveModel(ctx),
   };
-  const prompt = resolveUsePrompt(ctx) ? resolvePrompt(ctx) : "";
+  const prompt = buildPromptWithContext(resolveUsePrompt(ctx) ? resolvePrompt(ctx) : "", ctx);
   if (prompt.length > 0) transcription.prompt = prompt;
   const language = resolveLanguage(ctx);
   if (language.length > 0) transcription.language = language;
@@ -499,10 +531,10 @@ const plugin: AsrPlugin = {
       "OpenAI 音声認識（文字起こし、Chat Completions、Realtime ストリーミング）。",
       "التعرّف على الكلام عبر OpenAI (النسخ النصي وChat Completions والبث الفوري Realtime).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming", "custom"],
-    capabilities: ["batch", "streaming", "backup_candidate", "multi_profile"],
+    capabilities: ["batch", "streaming", "backup_candidate", "multi_profile", "hotwords", "context_prompt"],
     allowedDomains: ["api.openai.com"],
     allowUserConfiguredEndpointHost: true,
     batchAudioFormat: "wav_16k_mono",
@@ -510,6 +542,26 @@ const plugin: AsrPlugin = {
     streamFrameMs: 100,
     logRedaction: {
       sensitiveHeaders: ["authorization"],
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: { field: "useCompletions", equals: true },
+          mode: "direct_file",
+        },
+        {
+          when: { field: "streamingEnabled", equals: false },
+          mode: "direct_file",
+        },
+      ],
+      defaultMode: "unsupported",
+      defaultNotice: localized(
+        "The current OpenAI streaming model does not support re-recognition from recordings.",
+        "当前 OpenAI 流式模型不支持根据录音重新识别。",
+        "目前的 OpenAI 串流模型不支援依錄音重新辨識。",
+        "現在の OpenAI ストリーミングモデルは、録音からの再認識に対応していません。",
+        "نموذج OpenAI البثّي الحالي لا يدعم إعادة التعرّف من التسجيلات.",
+      ),
     },
     configSchema: [
       {
@@ -678,6 +730,23 @@ const plugin: AsrPlugin = {
           "موجّه مخصص (اختياري)",
         ),
       },
+      {
+        key: "openai_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#openai-compatible-endpoints",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#openai-compatible-endpoints",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#openai-compatible-endpoints",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#openai-compatible-endpoints",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -727,9 +796,10 @@ const plugin: AsrPlugin = {
 
     if (resolveUseCompletions(ctx)) {
       const customPrompt = resolvePrompt(ctx);
-      const prompt = resolveUsePrompt(ctx) && customPrompt.length > 0
+      const basePrompt = resolveUsePrompt(ctx) && customPrompt.length > 0
         ? customPrompt
         : defaultOmniPrompt(ctx.appLocale);
+      const prompt = buildPromptWithContext(basePrompt, ctx);
       const base64Audio = host.crypto.base64Encode(audio);
       const response = await host.http.request({
         url: resolvedEndpoint.endpoint,
@@ -750,9 +820,12 @@ const plugin: AsrPlugin = {
       { name: "file", audioHandle: audio },
       { name: "response_format", value: "json" },
     ];
-    const prompt = resolvePrompt(ctx);
-    if (resolveUsePrompt(ctx) && prompt.length > 0) {
-      parts.push({ name: "prompt", value: prompt });
+    const batchPrompt = buildPromptWithContext(
+      resolveUsePrompt(ctx) ? resolvePrompt(ctx) : "",
+      ctx,
+    );
+    if (batchPrompt.length > 0) {
+      parts.push({ name: "prompt", value: batchPrompt });
     }
     const language = resolveLanguage(ctx);
     if (language.length > 0) {

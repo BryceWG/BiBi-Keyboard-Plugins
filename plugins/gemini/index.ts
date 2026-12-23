@@ -179,7 +179,18 @@ function defaultPrompt(appLocale: string): string {
 
 function resolveGeminiPrompt(ctx: AsrSessionContext): string {
   const raw = typeof ctx.config.prompt === "string" ? ctx.config.prompt : "";
-  return raw.trim().length > 0 ? raw : defaultPrompt(ctx.appLocale);
+  const prompt = raw.trim().length > 0 ? raw : defaultPrompt(ctx.appLocale);
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  const terms = hotwordTerms(ctx);
+  if (contextText.length === 0 && terms.length === 0) return prompt;
+  let result = prompt;
+  if (contextText.length > 0) {
+    result += `\n\n## 场景/上下文信息\n${contextText}`;
+  }
+  if (terms.length > 0) {
+    result += `\n\n## 关注名词/术语/热词\n${terms.join("、")}`;
+  }
+  return result;
 }
 
 function stripRepeatedModelPrefix(raw: string): string {
@@ -425,14 +436,30 @@ function sanitizeLiveError(raw: string, apiKey: string): string {
   return value.slice(0, 200);
 }
 
+function hotwordTerms(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  return terms;
+}
+
 function buildLiveSetupMessage(
   model: string,
   languages: string[],
   smart: boolean,
   sourceText: string | null,
+  customVocabulary: string[],
 ): string {
   const inputAudioTranscription: Record<string, unknown> = {};
   if (languages.length > 0) inputAudioTranscription.languageCodes = languages;
+  if (customVocabulary.length > 0) inputAudioTranscription.customVocabulary = customVocabulary;
   if (sourceText !== null) {
     inputAudioTranscription.mode = "SMART";
     inputAudioTranscription.sourceText = sourceText;
@@ -537,10 +564,10 @@ const plugin: AsrPlugin = {
       "Google Gemini 音声認識（ネイティブマルチモーダル generateContent、Transcribe Interactions API、Live WebSocket ストリーミング）。",
       "التعرّف على الكلام عبر Google Gemini (generateContent متعدد الوسائط الأصلي، وTranscribe Interactions API، وبث Live عبر WebSocket).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming", "custom"],
-    capabilities: ["batch", "streaming", "backup_candidate", "voice_edit_native"],
+    capabilities: ["batch", "streaming", "backup_candidate", "voice_edit_native", "hotwords", "context_prompt"],
     allowedDomains: ["generativelanguage.googleapis.com"],
     allowUserConfiguredEndpointHost: true,
     batchAudioFormat: "wav_16k_mono",
@@ -549,6 +576,30 @@ const plugin: AsrPlugin = {
     logRedaction: {
       redactPath: true,
       sensitiveHeaders: ["x-goog-api-key"],
+    },
+    nativeVoiceEdit: {
+      when: { field: "asrMode", equals: "transcribe" },
+      maxSourceBytes: 65536,
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: [
+            { field: "asrMode", equals: "transcribe" },
+            { field: "transcribeModel", in: ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"] },
+          ],
+          mode: "replay_stream",
+        },
+        {
+          when: [
+            { field: "asrMode", equals: "transcribe" },
+            { field: "transcribeModel", custom: true },
+            { field: "transcribeLiveEnabled", equals: true },
+          ],
+          mode: "replay_stream",
+        },
+      ],
+      defaultMode: "direct_file",
     },
     configSchema: [
       {
@@ -826,6 +877,23 @@ const plugin: AsrPlugin = {
             "フィラーを除去し、言い直しを修正して書式を再構成します。逐語内容が変わる場合があります。",
             "يزيل كلمات الحشو ويصحح زلات الكلام ويعيد تنسيق النص، وقد يغير المحتوى الحرفي.",
           ),
+        },
+      },
+      {
+        key: "gemini_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#gemini",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#gemini",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#gemini",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#gemini",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
         },
       },
     ],
@@ -1160,7 +1228,9 @@ const plugin: AsrPlugin = {
         }
         ws = client;
         try {
-          client.sendText(buildLiveSetupMessage(model, languages, smartEnabled, sourceText));
+          client.sendText(buildLiveSetupMessage(
+            model, languages, smartEnabled, sourceText, hotwordTerms(ctx).slice(0, 1000),
+          ));
         } catch (_) {
           finishFailure("ASR Error: send setup failed", "WEBSOCKET_CONNECT_FAILED", "send_setup_failed");
           return;
@@ -1312,6 +1382,8 @@ async function recognizeTranscribe(
   };
   const transcriptionConfig: Record<string, unknown> = {};
   if (languages.length > 0) transcriptionConfig.language_codes = languages;
+  const vocabulary = hotwordTerms(ctx).slice(0, 1000);
+  if (vocabulary.length > 0) transcriptionConfig.custom_vocabulary = vocabulary;
   if (sourceText !== null) {
     transcriptionConfig.mode = { type: "smart", source_text: sourceText };
   } else if (smart) {

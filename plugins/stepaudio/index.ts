@@ -175,20 +175,93 @@ function appendSseDataText(out: string[], event: string, data: string): void {
   }
 }
 
-function parseSseText(body: string): string {
-  if (body.trim().length === 0) return "";
+interface SseBusinessError {
+  code: string | number;
+  message: string;
+}
+
+function normalizeSseErrorCode(raw: unknown): string | number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim().slice(0, 64);
+  return "API_ERROR";
+}
+
+function detectSseBusinessError(event: string, data: string): SseBusinessError | null {
+  const eventName = event.trim().toLowerCase();
+  const raw = data.trim();
+  if (raw.length === 0) {
+    return eventName === "error"
+      ? { code: "API_ERROR", message: "StepAudio SSE error" }
+      : null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_) {
+    return eventName === "error" ? { code: "API_ERROR", message: raw.slice(0, 200) } : null;
+  }
+  if (!isRecord(parsed)) {
+    return eventName === "error" ? { code: "API_ERROR", message: raw.slice(0, 200) } : null;
+  }
+  const type = readDirectText(parsed.type).trim().toLowerCase();
+  const isErrorEvent = eventName === "error" || type === "error";
+  const rawError = parsed.error;
+  if (rawError !== undefined && rawError !== null) {
+    let code = normalizeSseErrorCode(parsed.code);
+    let message = "";
+    if (typeof rawError === "string") {
+      message = rawError.trim();
+    } else if (isRecord(rawError)) {
+      code = normalizeSseErrorCode(rawError.code ?? parsed.code);
+      message = readDirectText(rawError.message).trim() ||
+        readDirectText(rawError.text).trim() ||
+        readDirectText(rawError.content).trim();
+    }
+    if (message.length === 0) {
+      message = readDirectText(parsed.message).trim() || "StepAudio SSE error";
+    }
+    return { code, message: message.slice(0, 200) };
+  }
+  if (isErrorEvent) {
+    const code = normalizeSseErrorCode(parsed.code ?? parsed.error_code);
+    const message = readDirectText(parsed.message).trim() ||
+      readDirectText(parsed.msg).trim() ||
+      readDirectText(parsed.detail).trim() ||
+      "StepAudio SSE error";
+    return { code, message: message.slice(0, 200) };
+  }
+  return null;
+}
+
+function parseSseText(body: string): { text: string; error: SseBusinessError | null } {
+  if (body.trim().length === 0) return { text: "", error: null };
   const out: string[] = [];
   let currentEvent = "";
   let dataLines: string[] = [];
+  let businessError: SseBusinessError | null = null;
+  let sawSseField = false;
 
   function flush(): void {
-    if (dataLines.length === 0) return;
-    const data = dataLines.join("\n").trim();
-    if (data.length > 0 && data !== "[DONE]") {
-      appendSseDataText(out, currentEvent, data);
-    }
+    const event = currentEvent;
+    const lines = dataLines;
     currentEvent = "";
     dataLines = [];
+    if (lines.length === 0) {
+      if (businessError === null && event.trim().toLowerCase() === "error") {
+        businessError = detectSseBusinessError(event, "");
+      }
+      return;
+    }
+    const data = lines.join("\n").trim();
+    if (data.length === 0 || data === "[DONE]") return;
+    if (businessError === null) {
+      const detected = detectSseBusinessError(event, data);
+      if (detected !== null) {
+        businessError = detected;
+        return;
+      }
+    }
+    appendSseDataText(out, event, data);
   }
 
   const lines = body.split(/\r\n|\n|\r/);
@@ -197,22 +270,61 @@ function parseSseText(body: string): string {
     if (line.length === 0) {
       flush();
     } else if (line.startsWith("event:")) {
+      sawSseField = true;
       currentEvent = line.slice("event:".length).trim();
     } else if (line.startsWith("data:")) {
+      sawSseField = true;
       dataLines.push(line.slice("data:".length).trim());
     }
   }
   flush();
-  return out.join("").trim();
+  if (businessError === null && !sawSseField) {
+    const detected = detectSseBusinessError("", body.trim());
+    if (detected !== null) businessError = detected;
+  }
+  return { text: out.join("").trim(), error: businessError };
 }
 
-function buildBatchTranscription(ctx: AsrSessionContext, model: string): Record<string, unknown> {
+function buildBatchHotwords(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const hotwords: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.replace(/\n/g, " ").replace(/\r/g, " ").trim().replace(/\s+/g, " ");
+    if (!term || term.length > 120) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    hotwords.push(term);
+  }
+  return hotwords;
+}
+
+function buildStreamHotwords(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const hotwords: string[] = [];
+  for (const { word } of ctx.hotwords) {
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    hotwords.push(term);
+  }
+  return hotwords;
+}
+
+function buildTranscription(
+  ctx: AsrSessionContext,
+  model: string,
+  hotwords: string[],
+): Record<string, unknown> {
   const transcription: Record<string, unknown> = {
     model,
     enable_itn: resolveUseItn(ctx),
   };
   const language = resolveLanguage(ctx);
   if (language.length > 0) transcription.language = language;
+  if (hotwords.length > 0) transcription.hotwords = hotwords;
   return transcription;
 }
 
@@ -235,13 +347,8 @@ function buildAudioFormat(audio: AudioHandle): Record<string, unknown> {
 }
 
 function buildStreamSessionConfig(ctx: AsrSessionContext): Record<string, unknown> {
-  const transcription: Record<string, unknown> = {
-    model: STREAM_MODEL,
-    enable_itn: resolveUseItn(ctx),
-    full_rerun_on_commit: true,
-  };
-  const language = resolveLanguage(ctx);
-  if (language.length > 0) transcription.language = language;
+  const transcription = buildTranscription(ctx, STREAM_MODEL, buildStreamHotwords(ctx));
+  transcription.full_rerun_on_commit = true;
   return {
     audio: {
       input: {
@@ -270,10 +377,10 @@ const plugin: AsrPlugin = {
       "StepFun StepAudio 音声認識（バッチ SSE とリアルタイムストリーミング）。",
       "التعرّف على الكلام عبر StepFun StepAudio (دفعة SSE وبث فوري).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming", "chinese_dialect", "accurate"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
+    capabilities: ["batch", "streaming", "backup_candidate", "hotwords"],
     allowedDomains: ["api.stepfun.com"],
     allowUserConfiguredEndpointHost: true,
     batchAudioFormat: "pcm_16k_mono",
@@ -281,6 +388,15 @@ const plugin: AsrPlugin = {
     streamFrameMs: 100,
     logRedaction: {
       sensitiveHeaders: ["authorization"],
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: { field: "model", equals: "stepaudio-2.5-asr-stream" },
+          mode: "replay_stream",
+        },
+      ],
+      defaultMode: "direct_file",
     },
     configSchema: [
       {
@@ -499,6 +615,23 @@ const plugin: AsrPlugin = {
           "تفعيل ITN (التعرّف الذكي على الأرقام)",
         ),
       },
+      {
+        key: "stepaudio_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#stepaudio",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#stepaudio",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#stepaudio",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#stepaudio",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -540,7 +673,7 @@ const plugin: AsrPlugin = {
       audio: {
         data: host.crypto.base64Encode(audio),
         input: {
-          transcription: buildBatchTranscription(ctx, model),
+          transcription: buildTranscription(ctx, model, buildBatchHotwords(ctx)),
           format: buildAudioFormat(audio),
         },
       },
@@ -555,7 +688,22 @@ const plugin: AsrPlugin = {
       jsonBody: body,
     });
     if (!response.ok) return httpFailure(response);
-    return { text: parseSseText(response.text) };
+    const sse = parseSseText(response.text);
+    if (sse.error !== null) {
+      try {
+        host.http.markBusinessError(response.requestId, sse.error.code, sse.error.message);
+      } catch (_) {
+        // API Log business-error marking is best effort.
+      }
+      return {
+        error: {
+          code: sse.error.code,
+          message: sse.error.message,
+          retryable: false,
+        },
+      };
+    }
+    return { text: sse.text };
   },
 
   createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): StreamSession {

@@ -118,6 +118,40 @@ function joinTextSegments(left: string, right: string): string {
   return `${a} ${b}`;
 }
 
+function collectHotwords(ctx: AsrSessionContext, streaming: boolean): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  const limit = streaming ? 10_000 : 1_000;
+  for (const { word } of ctx.hotwords) {
+    const term = word.replace(/\s+/g, " ").trim();
+    if (!term || [...term].length > 50) continue;
+    if (!streaming && (term.split(" ").length > 5 || /[<>{}\[\]\\]/.test(term))) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+    if (terms.length === limit) break;
+  }
+  return terms;
+}
+
+function resolveLiveKeyterms(hotwords: string[]): string[] {
+  return hotwords.filter((term) => [...term].length <= 20).slice(0, 50);
+}
+
+function buildFirstAudioChunk(hotwords: string[], contextText: string): string | null {
+  if (hotwords.length === 0 && contextText.length === 0) return null;
+  const payload: Record<string, unknown> = {
+    message_type: "input_audio_chunk",
+    audio_base_64: "",
+    commit: false,
+    sample_rate: SAMPLE_RATE,
+  };
+  if (hotwords.length > 0) payload.keyterm_library = hotwords;
+  if (contextText.length > 0) payload.previous_text = contextText;
+  return JSON.stringify(payload);
+}
+
 function buildBatchMultipart(audio: AudioHandle, ctx: AsrSessionContext) {
   const parts: Array<{
     name: string;
@@ -139,6 +173,9 @@ function buildBatchMultipart(audio: AudioHandle, ctx: AsrSessionContext) {
   const language = normalizeLanguage(ctx.config.language);
   if (language.length > 0) {
     parts.push({ name: "language_code", value: language });
+  }
+  for (const word of collectHotwords(ctx, false)) {
+    parts.push({ name: "keyterms", value: word });
   }
   return parts;
 }
@@ -249,7 +286,7 @@ function parseTextFromResponse(data: unknown): string {
   return lines.join("\n").trim();
 }
 
-function buildStreamUrl(ctx: AsrSessionContext): string {
+function buildStreamUrl(ctx: AsrSessionContext, hotwords: string[]): string {
   const params: Array<[string, string]> = [
     ["model_id", STREAM_MODEL],
     ["audio_format", "pcm_16000"],
@@ -259,6 +296,9 @@ function buildStreamUrl(ctx: AsrSessionContext): string {
   const language = normalizeLanguage(ctx.config.language);
   if (language.length > 0) {
     params.push(["language_code", language]);
+  }
+  for (const word of resolveLiveKeyterms(hotwords)) {
+    params.push(["keyterms", word]);
   }
   const query = params
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
@@ -291,10 +331,10 @@ const plugin: AsrPlugin = {
       "ElevenLabs 音声認識（バッチとリアルタイムストリーミング）。",
       "التعرّف على الكلام عبر ElevenLabs (معالجة دفعة وبث فوري).",
     ),
-    version: "1.0.0",
+    version: "1.1.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
+    capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: ["api.elevenlabs.io"],
     batchAudioFormat: "wav_16k_mono",
     streamSampleRate: SAMPLE_RATE,
@@ -358,6 +398,23 @@ const plugin: AsrPlugin = {
             "ストリーミング認識を使用し、話しながらリアルタイムで結果を受け取ります。",
             "يستخدم بثاً فورياً لعرض النص أثناء الكلام.",
           ),
+        },
+      },
+      {
+        key: "eleven_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#elevenlabs",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#elevenlabs",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#elevenlabs",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#elevenlabs",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
         },
       },
     ],
@@ -564,10 +621,12 @@ const plugin: AsrPlugin = {
           emitErrorOnce("Please configure ElevenLabs API Key first", "MISSING_API_KEY");
           return;
         }
+        const liveHotwords = collectHotwords(ctx, true);
+        const contextText = (ctx.contextPrompt ?? "").trim();
         let client: WsClient;
         try {
           client = await host.ws.connect({
-            url: buildStreamUrl(ctx),
+            url: buildStreamUrl(ctx, liveHotwords),
             headers: {
               "xi-api-key": apiKey,
             },
@@ -594,6 +653,8 @@ const plugin: AsrPlugin = {
         }
         ws = client;
         try {
+          const firstAudioChunk = buildFirstAudioChunk(liveHotwords, contextText);
+          if (firstAudioChunk !== null) client.sendText(firstAudioChunk);
           client.setAudioReady(true);
         } catch (_) {
           emitErrorOnce("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED");

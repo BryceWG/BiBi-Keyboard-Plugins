@@ -130,6 +130,23 @@ const plugin: AsrPlugin = {
           ar: "نموذج التعرّف",
         },
       },
+      {
+        key: "openrouter_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#openrouter",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#openrouter",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#openrouter",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#openrouter",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
