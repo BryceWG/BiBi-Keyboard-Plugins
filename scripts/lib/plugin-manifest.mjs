@@ -176,6 +176,9 @@ export function validateManifest(manifest, label = "manifest") {
       fail(updateUrlPath, "must be a valid HTTPS plugin script URL without credentials or fragment");
     }
   }
+  if ("icon" in manifest) {
+    validateIcon(manifest.icon, `${root}.icon`);
+  }
 
   const version = expectString(required(manifest, "version", `${root}.version`), `${root}.version`);
   if (!SEMVER_REGEX.test(version)) fail(`${root}.version`, "must be a valid SemVer version");
@@ -294,6 +297,39 @@ export function validateManifest(manifest, label = "manifest") {
     capabilities: capabilitySet,
     hasHotwordSync: Object.prototype.hasOwnProperty.call(manifest, "hotwordSync"),
   };
+}
+
+function validateIcon(value, path) {
+  if (typeof value === "string") {
+    validateIconUrl(value, path);
+    return;
+  }
+  if (!isPlainObject(value)) fail(path, "must be a string or an object with light/dark URLs");
+  for (const key of Object.keys(value)) {
+    if (key !== "light" && key !== "dark") {
+      fail(`${path}.${key}`, "is not a supported icon field");
+    }
+  }
+  validateIconUrl(required(value, "light", `${path}.light`), `${path}.light`);
+  if ("dark" in value) validateIconUrl(value.dark, `${path}.dark`);
+}
+
+function validateIconUrl(value, path) {
+  const message = "must be a valid HTTPS icon URL without credentials or fragment";
+  if (typeof value !== "string") fail(path, message);
+  if (value.length === 0) fail(path, message);
+  if (value.length > 2048) fail(path, `${message} (maximum 2048 characters)`);
+  if (value.trim() !== value || /\s/.test(value)) fail(path, message);
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch (_) {
+    fail(path, message);
+  }
+  if (parsed.protocol !== "https:") fail(path, message);
+  if (!parsed.hostname) fail(path, message);
+  if (parsed.username !== "" || parsed.password !== "") fail(path, message);
+  if (parsed.hash !== "" || value.includes("#")) fail(path, message);
 }
 
 function validateLocalSherpa(value, path, configKeys) {

@@ -40,6 +40,8 @@ export type AudioFormat =
 
 export type PluginType = "asr";
 
+export type PluginIconSpec = string | { light: string; dark?: string };
+
 export type PluginRuntime = "js" | "local_sherpa";
 
 export type SherpaFamilyId =
@@ -302,6 +304,8 @@ export interface PluginManifest {
   homepage?: string;
   /** 可选：稳定的 HTTPS `.bibi-asr.js` 下载直链；更新检查要求同插件 ID 且 SemVer 严格更新 */
   updateUrl?: string;
+  /** 可选：远程图标 HTTPS URL，或分别指定亮色/暗色图标 URL */
+  icon?: PluginIconSpec;
   /** SemVer 版本号 */
   version: string;
   /** 所需最低宿主插件 API 版本，当前为 1 */

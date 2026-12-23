@@ -5,6 +5,7 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promise
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import esbuild from "esbuild";
+import { loadBuiltinIcons } from "./lib/builtin-icons.mjs";
 import {
   PLUGIN_SOURCE_MAX_BYTES,
   isPlainObject,
@@ -16,6 +17,7 @@ const PLUGINS_DIR = path.join(ROOT, "plugins");
 const DIST_DIR = path.join(ROOT, "dist");
 const DIST_PLUGINS_DIR = path.join(DIST_DIR, "plugins");
 const DIST_MANIFESTS_DIR = path.join(DIST_DIR, "manifests");
+const DIST_ICONS_DIR = path.join(DIST_DIR, "icons");
 const LOCAL_INDEX_PATH = path.join(DIST_DIR, "local-index.json");
 const LOCAL_INDEX_KIND = "bibi-keyboard-plugins-local-build";
 
@@ -28,6 +30,7 @@ function usage() {
     "Builds plugins/<id>/index.ts into:",
     "  dist/plugins/<id>-<version>.bibi-asr.js",
     "  dist/manifests/<id>.json",
+    "  dist/icons/<file>.webp",
     "  dist/local-index.json",
     "",
     "With no --plugin/positional id, all plugins under plugins/ are built.",
@@ -355,9 +358,19 @@ async function main() {
   }
   for (const artifact of built) entries.set(artifact.entry.id, artifact.entry);
   const sortedEntries = [...entries.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const iconSelection = await loadBuiltinIcons(sortedEntries.map((entry) => entry.id), ROOT);
+  for (const entry of sortedEntries) {
+    const bundledIcon = iconSelection.bundledByPlugin.get(entry.id);
+    if (bundledIcon) {
+      entry.bundledIcon = bundledIcon;
+    } else {
+      delete entry.bundledIcon;
+    }
+  }
 
   const keepScripts = new Set(sortedEntries.map((entry) => path.basename(entry.script)));
   const keepManifests = new Set(sortedEntries.map((entry) => path.basename(entry.manifest)));
+  const keepIcons = new Set(iconSelection.iconFiles.keys());
   const localIndex = {
     schemaVersion: 1,
     kind: LOCAL_INDEX_KIND,
@@ -370,15 +383,21 @@ async function main() {
     await writeAtomic(path.join(DIST_DIR, artifact.entry.script), artifact.scriptBytes);
     await writeAtomic(path.join(DIST_DIR, artifact.entry.manifest), artifact.manifestBytes);
   }
+  for (const [name, bytes] of iconSelection.iconFiles) {
+    await writeAtomic(path.join(DIST_ICONS_DIR, name), bytes);
+  }
   await writeAtomic(LOCAL_INDEX_PATH, localIndexBytes);
   await cleanupDirectory(DIST_PLUGINS_DIR, keepScripts);
   await cleanupDirectory(DIST_MANIFESTS_DIR, keepManifests);
+  await cleanupDirectory(DIST_ICONS_DIR, keepIcons);
 
   for (const artifact of built) {
     const { id, version, script, sha256: digest } = artifact.entry;
     console.log(`built ${id} ${version} -> dist/${script} (sha256 ${digest})`);
   }
-  console.log(`dist/local-index.json now lists ${sortedEntries.length} plugin(s)`);
+  console.log(
+    `dist/local-index.json now lists ${sortedEntries.length} plugin(s) with ${keepIcons.size} icon file(s)`,
+  );
 }
 
 export { buildPlugin, sha256, toPureJson, writeAtomic };

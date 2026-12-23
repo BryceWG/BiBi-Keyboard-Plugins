@@ -11,6 +11,7 @@
     "check": "npm run typecheck && npm run build && npm run build:standalone"
   },
   "devDependencies": {
+    "@lobehub/icons-static-webp": "2.11.0",
     "esbuild": "0.28.2",
     "typescript": "5.9.3"
   }
