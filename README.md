@@ -18,7 +18,9 @@ Official ASR plugin sources, SDK v1 types, and the **local trusted build path** 
 >   declare a remote HTTPS `manifest.icon`.
 > - `npm run build:market` produces a deterministic v1 `dist-market/market-index.json` plus stable
 >   `plugins/<id>.bibi-asr.js` and `icons/<file>.webp` assets for static HTTPS hosting (all 21
->   built-in plugins + standalone `cohere_nano` and `mistral`, 23 plugins in total).
+>   built-in plugins + standalone `cohere_nano` and `mistral`, 23 plugins in total). The official
+>   market homepage is `https://bibi.brycewg.com/plugins/`; the GitHub Pages root `index.html` is a
+>   minimal redirect stub to that page.
 > - Ed25519 signature generation/verification, update-source subscription management, and an
 >   official hosted marketplace endpoint are **not** implemented yet. `dist/local-index.json` is an
 >   unsigned local build contract and must not be treated as an online market index.
@@ -196,20 +198,18 @@ When a market icon is resolved, a locally bundled icon wins; otherwise the build
 
 ```text
 dist-market/
-  index.html                     # bilingual static landing page (guide + searchable catalog)
+  index.html                     # minimal redirect stub to https://bibi.brycewg.com/plugins/
   market-index.json
   .nojekyll                      # empty file disabling Jekyll processing on GitHub Pages
   plugins/<id>.bibi-asr.js       # stable path, same bytes as the built plugin
   icons/<file>.webp              # only icons referenced by bundled mappings
 ```
 
-`index.html` is fully self-contained (inline CSS/JS, no external CDN or framework): it follows
-`prefers-color-scheme`, switches between Chinese and English (defaulting from
-`navigator.language`), shows the official market index URL (adapting to `--base-url` if provided)
-with copy feedback, renders the full catalog statically from the generated `market-index.json`
-with standalone plugins highlighted first, and provides client-side search plus online/local
-filters. Card download links use relative `plugins/<id>.bibi-asr.js` paths and the build-time
-`updatedAt` is shown only when `--updated-at` was passed.
+The official plugin market homepage is hosted at `https://bibi.brycewg.com/plugins/`. GitHub Pages
+remains the static CDN for `market-index.json`, `plugins/*.bibi-asr.js`, and `icons/*.webp`; its
+root `index.html` is a compact self-contained redirect stub that sends visitors to the official
+homepage via `<meta http-equiv="refresh">` and `window.location.replace`, with `<noscript>` and
+fallback links to the official homepage, `./market-index.json`, and the GitHub repository.
 
 `market-index.json` v1 fields:
 
@@ -255,7 +255,8 @@ For local or alternative static hosting:
    `npm run build:market -- --base-url https://brycewg.github.io/BiBi-Keyboard-Plugins`.
 3. Upload `dist-market/` to GitHub Pages (for example a `gh-pages` branch or a Pages deployment
    action) or any static HTTPS host so the final paths are:
-   - `https://brycewg.github.io/BiBi-Keyboard-Plugins/` (`index.html` landing page)
+   - `https://bibi.brycewg.com/plugins/` (official plugin market homepage)
+   - `https://brycewg.github.io/BiBi-Keyboard-Plugins/` (`index.html` redirect stub to the official homepage)
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/market-index.json`
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/<id>.bibi-asr.js`
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/icons/<file>.webp`
