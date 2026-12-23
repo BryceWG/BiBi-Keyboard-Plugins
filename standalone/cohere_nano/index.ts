@@ -133,6 +133,8 @@ const plugin: LocalSherpaPlugin = {
       "نسخ متعدد اللغات دون اتصال عبر Cohere Transcribe 2.0 Nano (14 لغة مع كشف تلقائي للغة).",
     ),
     author: "BiBi-Keyboard",
+    icon: "https://cdn.jsdelivr.net/npm/@lobehub/icons-static-webp@2.11.0/light/cohere-color.webp",
+    updateUrl: "https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/cohere_nano.bibi-asr.js",
     version: "1.0.0",
     minApiVersion: 1,
     tags: ["local"],
