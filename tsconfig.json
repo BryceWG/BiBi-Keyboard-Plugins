@@ -13,6 +13,7 @@
   "include": [
     "sdk/**/*.d.ts",
     "plugins/**/*.ts",
+    "standalone/**/*.ts",
     "templates/**/*.ts"
   ]
 }

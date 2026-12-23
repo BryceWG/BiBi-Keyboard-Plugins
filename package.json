@@ -7,7 +7,8 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node scripts/build-plugins.mjs",
-    "check": "npm run typecheck && npm run build"
+    "build:standalone": "node scripts/build-standalone.mjs",
+    "check": "npm run typecheck && npm run build && npm run build:standalone"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
