@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildPlugin, writeAtomic } from "./build-plugins.mjs";
 import { loadBuiltinIcons } from "./lib/builtin-icons.mjs";
+import { renderMarketHomepage } from "./lib/market-homepage.mjs";
 import { validateMarketFiles, validateMarketIndex, validateUpdatedAt } from "./lib/plugin-market.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,6 +13,8 @@ const PLUGINS_DIR = path.join(ROOT, "plugins");
 const STANDALONE_DIR = path.join(ROOT, "standalone");
 const DIST_MARKET_DIR = path.join(ROOT, "dist-market");
 const MARKET_INDEX_PATH = path.join(DIST_MARKET_DIR, "market-index.json");
+const HOMEPAGE_PATH = path.join(DIST_MARKET_DIR, "index.html");
+const DEFAULT_PUBLIC_BASE_URL = "https://brycewg.github.io/BiBi-Keyboard-Plugins";
 const MARKET_METADATA = Object.freeze({
   id: "bibi-official",
   name: Object.freeze({
@@ -37,6 +40,7 @@ function usage() {
     "       npm run build:market",
     "",
     "Builds dist-market/ from all standalone/ and plugins/ sources:",
+    "  dist-market/index.html",
     "  dist-market/market-index.json",
     "  dist-market/plugins/<id>.bibi-asr.js",
     "  dist-market/icons/<file>.webp",
@@ -241,6 +245,18 @@ async function main() {
   if (options.updatedAt !== null) marketIndex.updatedAt = options.updatedAt;
   marketIndex.plugins = plugins;
   validateMarketIndex(marketIndex, "dist-market/market-index.json");
+  const standaloneIds = new Set(
+    built
+      .filter(({ source }) => source.kind === "standalone")
+      .map(({ manifest }) => manifest.id),
+  );
+  const homepageBytes = Buffer.from(
+    renderMarketHomepage(marketIndex, {
+      siteBaseUrl: options.baseUrl ?? DEFAULT_PUBLIC_BASE_URL,
+      standaloneIds,
+    }),
+    "utf8",
+  );
 
   // Everything is built and validated in memory before replacing dist-market/.
   await rm(DIST_MARKET_DIR, { recursive: true, force: true });
@@ -255,6 +271,7 @@ async function main() {
   await writeAtomic(path.join(DIST_MARKET_DIR, ".nojekyll"), Buffer.alloc(0));
   const marketBytes = Buffer.from(`${JSON.stringify(marketIndex, null, 2)}\n`, "utf8");
   await writeAtomic(MARKET_INDEX_PATH, marketBytes);
+  await writeAtomic(HOMEPAGE_PATH, homepageBytes);
 
   const writtenIndex = JSON.parse(await readFile(MARKET_INDEX_PATH, "utf8"));
   const verified = validateMarketFiles(writtenIndex, DIST_MARKET_DIR, "dist-market");
@@ -264,6 +281,10 @@ async function main() {
       throw new Error(`dist-market/icons/${name}: icon bytes mismatch after write`);
     }
   }
+  const writtenHomepage = await readFile(HOMEPAGE_PATH);
+  if (!writtenHomepage.equals(homepageBytes)) {
+    throw new Error("dist-market/index.html: homepage bytes mismatch after write");
+  }
 
   for (const plugin of writtenIndex.plugins) {
     console.log(`market ${plugin.id} ${plugin.version} -> dist-market/${plugin.scriptUrl.startsWith("https://") ? `plugins/${plugin.id}.bibi-asr.js` : plugin.scriptUrl} (sha256 ${plugin.sha256})`);
@@ -272,6 +293,10 @@ async function main() {
     `dist-market/market-index.json now lists ${verified.pluginCount} plugin(s), ` +
       `${iconSelection.iconFiles.size} icon file(s)` +
       (options.updatedAt === null ? " (updatedAt omitted for determinism)" : ` (updatedAt ${options.updatedAt})`),
+  );
+  console.log(
+    `dist-market/index.html generated (${standaloneIds.size} standalone highlighted, ` +
+      `${homepageBytes.length} bytes)`,
   );
 }
 

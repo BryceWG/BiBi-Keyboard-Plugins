@@ -196,11 +196,20 @@ When a market icon is resolved, a locally bundled icon wins; otherwise the build
 
 ```text
 dist-market/
+  index.html                     # bilingual static landing page (guide + searchable catalog)
   market-index.json
   .nojekyll                      # empty file disabling Jekyll processing on GitHub Pages
   plugins/<id>.bibi-asr.js       # stable path, same bytes as the built plugin
   icons/<file>.webp              # only icons referenced by bundled mappings
 ```
+
+`index.html` is fully self-contained (inline CSS/JS, no external CDN or framework): it follows
+`prefers-color-scheme`, switches between Chinese and English (defaulting from
+`navigator.language`), shows the official market index URL (adapting to `--base-url` if provided)
+with copy feedback, renders the full catalog statically from the generated `market-index.json`
+with standalone plugins highlighted first, and provides client-side search plus online/local
+filters. Card download links use relative `plugins/<id>.bibi-asr.js` paths and the build-time
+`updatedAt` is shown only when `--updated-at` was passed.
 
 `market-index.json` v1 fields:
 
@@ -246,6 +255,7 @@ For local or alternative static hosting:
    `npm run build:market -- --base-url https://brycewg.github.io/BiBi-Keyboard-Plugins`.
 3. Upload `dist-market/` to GitHub Pages (for example a `gh-pages` branch or a Pages deployment
    action) or any static HTTPS host so the final paths are:
+   - `https://brycewg.github.io/BiBi-Keyboard-Plugins/` (`index.html` landing page)
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/market-index.json`
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/<id>.bibi-asr.js`
    - `https://brycewg.github.io/BiBi-Keyboard-Plugins/icons/<file>.webp`
