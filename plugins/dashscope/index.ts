@@ -15,6 +15,9 @@ import type {
   AudioHandle,
   AudioSpecOverride,
   BatchRecognizeResult,
+  HostBridge,
+  HotwordSyncContext,
+  HotwordSyncResult,
   HttpResponse,
   LocalizedText,
   SelectOption,
@@ -42,11 +45,22 @@ const CN_HTTP_ORIGIN = "https://maas.qianwenaiapi.com";
 const INTL_HTTP_ORIGIN = "https://maas.qwencloudapi.com";
 const GENERATION_PATH = "/api/v1/services/aigc/multimodal-generation/generation";
 const CHAT_COMPLETIONS_PATH = "/compatible-mode/v1/chat/completions";
+const CUSTOMIZATION_PATH = "/api/v1/services/audio/asr/customization";
 const INFERENCE_WS_PATH = "/api-ws/v1/inference";
 const REALTIME_WS_PATH = "/api-ws/v1/realtime";
 const SAMPLE_RATE = 16000;
 const MAX_LANGUAGE_HINTS = 4;
 const BASE64_PLACEHOLDER = "{{base64}}";
+const SPEECH_BIASING_MODEL = "speech-biasing";
+const DEFAULT_VOCAB_PREFIX = "asrkb";
+const MAX_DASH_HOTWORDS = 2000;
+const DEFAULT_DASH_HOTWORD_WEIGHT = 4;
+const MIN_DASH_HOTWORD_WEIGHT = 1;
+const MAX_DASH_HOTWORD_WEIGHT = 5;
+const VOCAB_STATUS_POLL_ATTEMPTS = 8;
+const VOCAB_STATUS_POLL_INTERVAL_MS = 500;
+const VOCAB_LIST_PAGE_SIZE = 10;
+const HOTWORD_SYNC_REQUEST_TIMEOUT_MS = 20000;
 
 const APPEND_AUDIO_TEMPLATE = JSON.stringify({
   event_id: "event_{{eventId}}",
@@ -117,6 +131,15 @@ const PROMPT_MODELS = [
   QWEN35_OMNI_PLUS_MODEL,
 ];
 
+const PRECOMPILED_HOTWORD_MODELS = new Set<string>([
+  FUN_ASR_REALTIME_MODEL,
+  FUN_ASR_FLASH_MODEL,
+  QWEN_AUDIO_31_STREAMING_MODEL,
+  QWEN_AUDIO_31_MESSAGE_MODEL,
+  QWEN_AUDIO_31_FLASH_MODEL,
+  QWEN_AUDIO_30_STREAMING_MODEL,
+  QWEN_AUDIO_30_FLASH_MODEL,
+]);
 function localized(en: string, zhCN: string, zhTW: string, ja: string, ar: string): LocalizedText {
   return {
     default: en,
@@ -178,8 +201,12 @@ function normalizeModel(raw: unknown): string {
   return trimmed;
 }
 
+function resolveModelFromConfig(config: Record<string, unknown>): string {
+  return normalizeModel(config.model);
+}
+
 function resolveModel(ctx: AsrSessionContext): string {
-  return normalizeModel(configOf(ctx).model);
+  return resolveModelFromConfig(configOf(ctx));
 }
 
 function modelKey(model: string): string {
@@ -259,15 +286,23 @@ function resolveLanguages(ctx: AsrSessionContext): string[] {
   return normalizeLanguages(configOf(ctx).language);
 }
 
-function resolveRegion(ctx: AsrSessionContext): "cn" | "intl" | "custom" {
-  const region = readDirectText(configOf(ctx).region).trim().toLowerCase();
+function resolveRegionFromConfig(config: Record<string, unknown>): "cn" | "intl" | "custom" {
+  const region = readDirectText(config.region).trim().toLowerCase();
   if (region === "intl") return "intl";
   if (region === "custom") return "custom";
   return "cn";
 }
 
+function resolveRegion(ctx: AsrSessionContext): "cn" | "intl" | "custom" {
+  return resolveRegionFromConfig(configOf(ctx));
+}
+
+function resolveCustomEndpointFromConfig(config: Record<string, unknown>): string {
+  return readRawString(config.customEndpoint);
+}
+
 function resolveCustomEndpoint(ctx: AsrSessionContext): string {
-  return readRawString(configOf(ctx).customEndpoint);
+  return resolveCustomEndpointFromConfig(configOf(ctx));
 }
 
 function normalizeCustomHttpOrigin(raw: string): string | null {
@@ -322,14 +357,18 @@ function normalizeCustomHttpOrigin(raw: string): string | null {
   return `${scheme}://${host}${hasPort ? `:${port}` : ""}`;
 }
 
-function resolveHttpOrigin(ctx: AsrSessionContext): string {
-  const region = resolveRegion(ctx);
+function resolveHttpOriginFromConfig(config: Record<string, unknown>): string {
+  const region = resolveRegionFromConfig(config);
   if (region === "intl") return INTL_HTTP_ORIGIN;
   if (region === "custom") {
-    const custom = resolveCustomEndpoint(ctx);
+    const custom = resolveCustomEndpointFromConfig(config);
     return normalizeCustomHttpOrigin(custom) ?? custom;
   }
   return CN_HTTP_ORIGIN;
+}
+
+function resolveHttpOrigin(ctx: AsrSessionContext): string {
+  return resolveHttpOriginFromConfig(configOf(ctx));
 }
 
 function toWebsocketOrigin(httpOrigin: string): string {
@@ -397,13 +436,36 @@ function buildAudioDataUri(base64Audio: string, mimeType: string): string {
   return `data:${mimeType};base64,${base64Audio}`;
 }
 
+// DashScope hotwords are consumed exclusively through the precompiled vocabulary ID
+// (`precompiledHotwordId` -> `parameters.vocabulary_id`); never inject `ctx.hotwords` into prompts.
+function appendContextPrompt(basePrompt: string, ctx: AsrSessionContext): string {
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  if (contextText.length === 0) return basePrompt;
+  const section = `## 场景/上下文信息\n${contextText}`;
+  return basePrompt.trim().length > 0 ? `${basePrompt}\n\n${section}` : section;
+}
+
+function supportsPrecompiledHotwords(model: string): boolean {
+  return PRECOMPILED_HOTWORD_MODELS.has(modelKey(model));
+}
+
+function getPrecompiledDashVocabularyId(ctx: AsrSessionContext, model: string): string | null {
+  if (resolveApiKey(ctx).length === 0 || !supportsPrecompiledHotwords(model)) return null;
+  const raw = ctx.precompiledHotwordId;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function buildGenerationRequestBody(
+  ctx: AsrSessionContext,
   model: string,
   base64Audio: string,
   upload: UploadFormat,
   languages: string[],
   keepDialect: boolean,
   disfluencyRemoval: boolean,
+  vocabularyId: string | null,
 ): Record<string, unknown> {
   const parameters: Record<string, unknown> = {
     format: upload.format,
@@ -416,23 +478,33 @@ function buildGenerationRequestBody(
     parameters.keep_dialect = keepDialect;
     parameters.disfluency_removal_enabled = disfluencyRemoval;
   }
+  if (supportsPrecompiledHotwords(model) && vocabularyId !== null && vocabularyId.length > 0) {
+    parameters.vocabulary_id = vocabularyId;
+  }
+  const messages: Array<Record<string, unknown>> = [];
+  if (modelKey(model) === FUN_ASR_FLASH_MODEL || isQwenAudioModel(model)) {
+    const contextText = appendContextPrompt("", ctx).trim();
+    if (contextText.length > 0) {
+      messages.push({
+        role: "user",
+        content: [{ type: "input_text", text: contextText }],
+      });
+    }
+  }
+  messages.push({
+    role: "user",
+    content: [
+      {
+        type: "input_audio",
+        input_audio: {
+          data: buildAudioDataUri(base64Audio, upload.mimeType),
+        },
+      },
+    ],
+  });
   return {
     model,
-    input: {
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "input_audio",
-              input_audio: {
-                data: buildAudioDataUri(base64Audio, upload.mimeType),
-              },
-            },
-          ],
-        },
-      ],
-    },
+    input: { messages },
     parameters,
   };
 }
@@ -443,9 +515,10 @@ function buildQwen3FlashRequestBody(
   upload: UploadFormat,
   prompt: string,
   languages: string[],
+  ctx: AsrSessionContext,
 ): Record<string, unknown> {
   const messages: Array<Record<string, unknown>> = [];
-  const trimmedPrompt = prompt.trim();
+  const trimmedPrompt = appendContextPrompt(prompt.trim(), ctx).trim();
   if (trimmedPrompt.length > 0) {
     messages.push({
       role: "system",
@@ -522,6 +595,7 @@ function buildRecognitionParameters(
   keepDialect: boolean,
   autoPolish: boolean,
   taskId: string,
+  vocabularyId: string | null,
 ): Record<string, unknown> {
   const parameters: Record<string, unknown> = {
     format: "pcm",
@@ -544,6 +618,9 @@ function buildRecognitionParameters(
     parameters.intermediate_result_enabled = true;
     parameters.disfluency_removal_enabled = autoPolish;
   }
+  if (supportsPrecompiledHotwords(model) && vocabularyId !== null && vocabularyId.length > 0) {
+    parameters.vocabulary_id = vocabularyId;
+  }
   parameters.pre_task_id = taskId;
   return parameters;
 }
@@ -552,7 +629,7 @@ function buildRealtimeSessionConfig(ctx: AsrSessionContext): Record<string, unkn
   const config = configOf(ctx);
   const languages = resolveLanguages(ctx);
   const firstLanguage = languages.length > 0 ? languages[0] : "";
-  const trimmedPrompt = readRawString(config.prompt).trim();
+  const trimmedPrompt = appendContextPrompt(readRawString(config.prompt).trim(), ctx);
   const transcription: Record<string, unknown> = { model: null };
   if (firstLanguage.length > 0) transcription.language = firstLanguage;
   if (trimmedPrompt.length > 0) transcription.corpus = { text: trimmedPrompt };
@@ -1191,12 +1268,23 @@ function createRecognitionStreamSession(
     );
   }
 
-  function handleSocketClose(_code: number, _reason: string): void {
+  function handleSocketClose(_code: number, reason: string): void {
     const client = ws;
     ws = null;
     if (terminal || canceled) return;
-    noteResponse(client, "task.closed");
-    emitFinalOnce(currentTurnText + currentTurnStash);
+    if (finishing) {
+      noteResponse(client, "task.closed_fallback");
+      emitFinalOnce(currentTurnText + currentTurnStash);
+      return;
+    }
+    noteResponse(client, "closed_without_final");
+    const trimmedReason = reason.trim();
+    emitErrorOnce(
+      trimmedReason.length > 0
+        ? `WebSocket closed before final result: ${trimmedReason}`
+        : "WebSocket closed before final result",
+      "closed_without_final",
+    );
   }
 
   return {
@@ -1266,6 +1354,7 @@ function createRecognitionStreamSession(
             keepDialect,
             autoPolish,
             taskId,
+            getPrecompiledDashVocabularyId(ctx, model),
           ),
         },
       };
@@ -1780,6 +1869,477 @@ const MODEL_OPTIONS: SelectOption[] = [
   },
 ];
 
+interface DashVocabularyEntry {
+  text: string;
+  weight: number;
+}
+
+interface DashApiFailure {
+  ok: false;
+  code: string;
+  message: string;
+  retryable: boolean;
+  httpStatus?: number;
+}
+
+type DashApiResult =
+  | {
+      ok: true;
+      response: HttpResponse;
+      data: Record<string, unknown>;
+      output: Record<string, unknown>;
+    }
+  | DashApiFailure;
+
+function hotwordSyncError(code: string, message: string, retryable: boolean): HotwordSyncResult {
+  return {
+    status: "not_applicable",
+    vocabId: null,
+    error: {
+      code: code.slice(0, 64) || "SYNC_FAILED",
+      message: message.slice(0, 200),
+      retryable,
+    },
+  };
+}
+
+function normalizeSyncErrorCode(value: unknown, fallback: string): string {
+  const text = readDirectText(value).trim();
+  return (text.length > 0 ? text : fallback).slice(0, 64);
+}
+
+function isRetryableSyncHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function extractDashscopeErrorInfo(
+  response: HttpResponse,
+  secrets: string[],
+): { code: string; message: string } {
+  const fallback = `HTTP_${response.status}`;
+  const trimmed = response.text.trim();
+  if (trimmed.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        if (isRecord(parsed.error)) {
+          const code = readDirectText(parsed.error.code).trim();
+          const message = readDirectText(parsed.error.message).trim();
+          return {
+            code: normalizeSyncErrorCode(code, fallback),
+            message: sanitizeSensitive(
+              message.length > 0 ? message : trimmed.slice(0, 200),
+              secrets,
+            ),
+          };
+        }
+        const code = readDirectText(parsed.code).trim();
+        const message = readDirectText(parsed.message).trim();
+        if (code.length > 0 || message.length > 0) {
+          return {
+            code: normalizeSyncErrorCode(code, fallback),
+            message: sanitizeSensitive(
+              message.length > 0 ? message : trimmed.slice(0, 200),
+              secrets,
+            ),
+          };
+        }
+      }
+    } catch (_) {
+      // Fall back to the bounded body hint.
+    }
+  }
+  const hint = extractErrorHint(response.text, secrets);
+  return {
+    code: fallback,
+    message: hint.length > 0 ? hint : `HTTP ${response.status}`,
+  };
+}
+
+function mapDashSyncHostFailure(error: unknown): DashApiFailure {
+  const code = normalizeSyncErrorCode(readHostErrorCode(error), "HOST_ERROR");
+  let message = "DashScope hotword sync request failed";
+  if (code === "TIMEOUT") message = "DashScope hotword sync request timed out";
+  else if (code === "NETWORK_ERROR") message = "DashScope hotword sync network request failed";
+  else if (code === "DOMAIN_NOT_ALLOWED") message = "Request host is not allowed by plugin manifest";
+  else if (code === "INVALID_URL") message = "Invalid HTTP(S) URL";
+  else if (code === "CANCELED") message = "DashScope hotword sync request canceled";
+  return {
+    ok: false,
+    code,
+    message,
+    retryable: code === "TIMEOUT" || code === "NETWORK_ERROR",
+  };
+}
+
+function isFatalDashSyncFailure(failure: DashApiFailure): boolean {
+  if (failure.retryable) return true;
+  if (failure.httpStatus === 401 || failure.httpStatus === 403) return true;
+  return /apikey|api_key|unauthor|forbidden|accessdenied|permission/i.test(failure.code);
+}
+
+function dashApiFailureResult(failure: DashApiFailure): HotwordSyncResult {
+  return hotwordSyncError(failure.code, failure.message, failure.retryable);
+}
+
+function normalizeDashHotwordText(raw: unknown): string {
+  return readDirectText(raw).replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ");
+}
+
+function isLikelyDashscopeValidHotword(text: string): boolean {
+  if (text.length === 0 || text.length > 120) return false;
+  for (let index = 0; index < text.length; index++) {
+    if (text.charCodeAt(index) > 127) return text.length <= 15;
+  }
+  const wordCount = text.split(/\s+/).filter((part) => part.length > 0).length;
+  return wordCount <= 7;
+}
+
+function normalizeDashHotwords(items: unknown): DashVocabularyEntry[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const seen = new Set<string>();
+  const result: DashVocabularyEntry[] = [];
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    const text = normalizeDashHotwordText(item.word);
+    if (!isLikelyDashscopeValidHotword(text)) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    let weight = DEFAULT_DASH_HOTWORD_WEIGHT;
+    const rawWeight = item.weight;
+    if (typeof rawWeight === "number" && Number.isFinite(rawWeight)) {
+      weight = Math.trunc(rawWeight);
+    }
+    weight = Math.min(
+      MAX_DASH_HOTWORD_WEIGHT,
+      Math.max(MIN_DASH_HOTWORD_WEIGHT, weight),
+    );
+    seen.add(key);
+    result.push({ text, weight });
+  }
+  result.sort((left, right) => {
+    const a = left.text.toLowerCase();
+    const b = right.text.toLowerCase();
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  return result.slice(0, MAX_DASH_HOTWORDS);
+}
+
+function resolveDashVocabPrefix(raw: unknown): string {
+  const trimmed = readDirectText(raw).trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_VOCAB_PREFIX;
+}
+
+async function callDashVocabularyAction(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+  apiKey: string,
+  input: Record<string, unknown>,
+): Promise<DashApiResult> {
+  const origin = resolveHttpOriginFromConfig(ctx.config).trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(origin)) {
+    return {
+      ok: false,
+      code: "INVALID_URL",
+      message: "Invalid DashScope endpoint",
+      retryable: false,
+    };
+  }
+  const action = readDirectText(input.action).trim();
+  let response: HttpResponse;
+  try {
+    response = await bridge.http.request({
+      url: origin + CUSTOMIZATION_PATH,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      jsonBody: {
+        model: SPEECH_BIASING_MODEL,
+        input,
+      },
+      timeoutMs: HOTWORD_SYNC_REQUEST_TIMEOUT_MS,
+      logModel: SPEECH_BIASING_MODEL,
+      logRequestStructure: `json model=speech-biasing; input.action=${action}; vocabulary omitted`,
+    });
+  } catch (error) {
+    return mapDashSyncHostFailure(error);
+  }
+  const secrets = [apiKey];
+  if (!response.ok) {
+    const info = extractDashscopeErrorInfo(response, secrets);
+    return {
+      ok: false,
+      code: info.code,
+      message: `DashScope hotword sync failed: ${info.message}`,
+      retryable: isRetryableSyncHttpStatus(response.status),
+      httpStatus: response.status,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.text);
+  } catch (_) {
+    return {
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "DashScope returned invalid JSON",
+      retryable: true,
+      httpStatus: response.status,
+    };
+  }
+  if (!isRecord(parsed)) {
+    return {
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "DashScope returned an invalid response",
+      retryable: true,
+      httpStatus: response.status,
+    };
+  }
+  const businessError = detectBusinessError(parsed, secrets);
+  if (businessError !== null) {
+    try {
+      bridge.http.markBusinessError(
+        response.requestId,
+        businessError.code,
+        businessError.message,
+      );
+    } catch (_) {
+      // API Log business-error marking is best effort.
+    }
+    return {
+      ok: false,
+      code: normalizeSyncErrorCode(businessError.code, "API_ERROR"),
+      message: `DashScope hotword sync failed: ${businessError.message}`,
+      retryable: false,
+      httpStatus: response.status,
+    };
+  }
+  const output = isRecord(parsed.output) ? parsed.output : {};
+  return { ok: true, response, data: parsed, output };
+}
+
+function readDashOutputText(output: Record<string, unknown>, key: string): string {
+  return readDirectText(output[key]).trim();
+}
+
+function isUndeployedDashStatus(status: string): boolean {
+  return status.toUpperCase() === "UNDEPLOYED";
+}
+
+function isReadyDashStatus(status: string): boolean {
+  return status.toUpperCase() === "OK";
+}
+
+async function queryDashVocabulary(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+  apiKey: string,
+  vocabularyId: string,
+): Promise<DashApiResult> {
+  return callDashVocabularyAction(ctx, bridge, apiKey, {
+    action: "query_vocabulary",
+    vocabulary_id: vocabularyId,
+  });
+}
+
+async function findExistingDashVocabularyId(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+  apiKey: string,
+  prefix: string,
+  targetModel: string,
+): Promise<{ ok: true; id: string | null } | DashApiFailure> {
+  const listed = await callDashVocabularyAction(ctx, bridge, apiKey, {
+    action: "list_vocabulary",
+    prefix,
+    page_index: 0,
+    page_size: VOCAB_LIST_PAGE_SIZE,
+  });
+  if (!listed.ok) return listed;
+  const rawList = listed.output.vocabulary_list;
+  if (!Array.isArray(rawList)) return { ok: true, id: null };
+  let readyId: string | null = null;
+  let fallbackId: string | null = null;
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+    const vocabularyId = readDirectText(item.vocabulary_id).trim();
+    if (vocabularyId.length === 0) continue;
+    let status = readDirectText(item.status).trim();
+    if (isUndeployedDashStatus(status)) continue;
+    let itemTarget = readDirectText(item.target_model).trim();
+    if (itemTarget.length === 0) {
+      const detail = await queryDashVocabulary(ctx, bridge, apiKey, vocabularyId);
+      if (!detail.ok) {
+        if (isFatalDashSyncFailure(detail)) return detail;
+        continue;
+      }
+      itemTarget = readDashOutputText(detail.output, "target_model");
+      const detailStatus = readDashOutputText(detail.output, "status");
+      if (detailStatus.length > 0) status = detailStatus;
+      if (isUndeployedDashStatus(status)) continue;
+    }
+    if (
+      itemTarget.length > 0 &&
+      itemTarget.toLowerCase() !== targetModel.toLowerCase()
+    ) {
+      continue;
+    }
+    if (isReadyDashStatus(status)) {
+      if (readyId === null) readyId = vocabularyId;
+    } else if (fallbackId === null) {
+      fallbackId = vocabularyId;
+    }
+  }
+  return { ok: true, id: readyId ?? fallbackId };
+}
+
+async function waitUntilDashVocabularyReady(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+  apiKey: string,
+  vocabularyId: string,
+  targetModel: string,
+): Promise<HotwordSyncResult> {
+  for (let attempt = 0; attempt < VOCAB_STATUS_POLL_ATTEMPTS; attempt++) {
+    const queried = await queryDashVocabulary(ctx, bridge, apiKey, vocabularyId);
+    if (!queried.ok) return dashApiFailureResult(queried);
+    const status = readDashOutputText(queried.output, "status");
+    const returnedTarget = readDashOutputText(queried.output, "target_model");
+    if (
+      returnedTarget.length > 0 &&
+      returnedTarget.toLowerCase() !== targetModel.toLowerCase()
+    ) {
+      return hotwordSyncError(
+        "INVALID_RESPONSE",
+        "DashScope vocabulary target model mismatch",
+        false,
+      );
+    }
+    if (isReadyDashStatus(status)) {
+      return { status: "synced", vocabId: vocabularyId };
+    }
+    if (isUndeployedDashStatus(status)) {
+      return hotwordSyncError(
+        "VOCABULARY_UNDEPLOYED",
+        "DashScope vocabulary is undeployed",
+        true,
+      );
+    }
+    if (attempt < VOCAB_STATUS_POLL_ATTEMPTS - 1) {
+      await bridge.sleep(VOCAB_STATUS_POLL_INTERVAL_MS);
+    }
+  }
+  return hotwordSyncError(
+    "VOCABULARY_NOT_READY",
+    "DashScope vocabulary did not become ready in time",
+    true,
+  );
+}
+
+async function syncDashscopeHotwords(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+): Promise<HotwordSyncResult> {
+  const apiKey = readDirectText(ctx.config.apiKey).trim();
+  const model = resolveModelFromConfig(ctx.config);
+  if (apiKey.length === 0 || !supportsPrecompiledHotwords(model)) {
+    return { status: "not_applicable", vocabId: null };
+  }
+  try {
+    const hotwords = normalizeDashHotwords(ctx.hotwords);
+    const previousVocabId = readDirectText(ctx.previousVocabId).trim();
+    if (hotwords.length === 0) {
+      if (previousVocabId.length === 0) {
+        return { status: "deleted", vocabId: null };
+      }
+      const deleted = await callDashVocabularyAction(ctx, bridge, apiKey, {
+        action: "delete_vocabulary",
+        vocabulary_id: previousVocabId,
+      });
+      if (!deleted.ok) {
+        if (deleted.httpStatus === 404) return { status: "deleted", vocabId: null };
+        return dashApiFailureResult(deleted);
+      }
+      return { status: "deleted", vocabId: null };
+    }
+
+    const vocabulary = hotwords.map((item) => ({
+      text: item.text,
+      weight: item.weight,
+    }));
+    const prefix = resolveDashVocabPrefix(ctx.vocabNamePrefix);
+
+    if (previousVocabId.length > 0) {
+      const current = await queryDashVocabulary(ctx, bridge, apiKey, previousVocabId);
+      if (!current.ok) {
+        if (isFatalDashSyncFailure(current)) return dashApiFailureResult(current);
+      } else {
+        const currentTarget = readDashOutputText(current.output, "target_model");
+        const currentStatus = readDashOutputText(current.output, "status");
+        const targetMatches =
+          currentTarget.length === 0 ||
+          currentTarget.toLowerCase() === model.toLowerCase();
+        if (targetMatches && !isUndeployedDashStatus(currentStatus)) {
+          const updated = await callDashVocabularyAction(ctx, bridge, apiKey, {
+            action: "update_vocabulary",
+            vocabulary_id: previousVocabId,
+            vocabulary,
+          });
+          if (!updated.ok) return dashApiFailureResult(updated);
+          return waitUntilDashVocabularyReady(
+            ctx,
+            bridge,
+            apiKey,
+            previousVocabId,
+            model,
+          );
+        }
+      }
+    }
+
+    const existing = await findExistingDashVocabularyId(
+      ctx,
+      bridge,
+      apiKey,
+      prefix,
+      model,
+    );
+    if (!existing.ok) return dashApiFailureResult(existing);
+
+    let vocabularyId = existing.id;
+    if (vocabularyId !== null) {
+      const updated = await callDashVocabularyAction(ctx, bridge, apiKey, {
+        action: "update_vocabulary",
+        vocabulary_id: vocabularyId,
+        vocabulary,
+      });
+      if (!updated.ok) return dashApiFailureResult(updated);
+    } else {
+      const created = await callDashVocabularyAction(ctx, bridge, apiKey, {
+        action: "create_vocabulary",
+        target_model: model,
+        prefix,
+        vocabulary,
+      });
+      if (!created.ok) return dashApiFailureResult(created);
+      vocabularyId = readDashOutputText(created.output, "vocabulary_id");
+      if (vocabularyId.length === 0) {
+        return hotwordSyncError(
+          "INVALID_RESPONSE",
+          "DashScope did not return a vocabulary_id",
+          true,
+        );
+      }
+    }
+    return waitUntilDashVocabularyReady(ctx, bridge, apiKey, vocabularyId, model);
+  } catch (error) {
+    return dashApiFailureResult(mapDashSyncHostFailure(error));
+  }
+}
+
 const LANGUAGE_OPTIONS: SelectOption[] = [
   {
     value: "zh",
@@ -1848,10 +2408,17 @@ const plugin: AsrPlugin = {
       "Alibaba Qianwen（DashScope）音声認識（Fun-ASR / Qwen-Audio ファイル認識とリアルタイム WebSocket ストリーミング）。",
       "التعرّف على الكلام عبر Alibaba Qianwen (DashScope) (التعرّف على الملفات وبث WebSocket الفوري لنماذج Fun-ASR / Qwen-Audio).",
     ),
-    version: "1.0.0",
+    version: "1.3.0",
     minApiVersion: 1,
     tags: ["online", "recommended", "streaming", "non_streaming", "chinese_dialect", "accurate"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
+    capabilities: [
+      "batch",
+      "streaming",
+      "backup_candidate",
+      "hotwords",
+      "precompiled_hotwords",
+      "context_prompt",
+    ],
     allowedDomains: ["maas.qianwenaiapi.com", "maas.qwencloudapi.com"],
     allowUserConfiguredEndpointHost: true,
     batchAudioFormat: "wav_16k_mono",
@@ -1859,6 +2426,113 @@ const plugin: AsrPlugin = {
     streamFrameMs: 100,
     logRedaction: {
       sensitiveHeaders: ["authorization"],
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: { field: "model", equals: "fun-asr-realtime" },
+          mode: "mapped_fallback",
+          fallbackModel: "fun-asr-flash-2026-06-15",
+          fallbackModelLabel: localized(
+            "Fun-ASR-Flash (non-streaming)",
+            "Fun-ASR-Flash（非流式）",
+            "Fun-ASR-Flash（非串流）",
+            "Fun-ASR-Flash（非ストリーミング）",
+            "Fun-ASR-Flash (غير متدفق)",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Fun-ASR-Flash (non-streaming)”",
+            "录音重识别回退：支持，将使用“Fun-ASR-Flash（非流式）”",
+            "錄音重新辨識回退：支援，將使用「Fun-ASR-Flash（非串流）」",
+            "録音の再認識フォールバック：対応済み。「Fun-ASR-Flash（非ストリーミング）」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “Fun-ASR-Flash (غير متدفق)”",
+          ),
+        },
+        {
+          when: {
+            field: "model",
+            in: ["qwen-audio-3.1-asr-flash-message", "qwen-audio-3.1-asr-flash-streaming"],
+          },
+          mode: "mapped_fallback",
+          fallbackModel: "qwen-audio-3.1-asr-flash",
+          fallbackModelLabel: localized(
+            "Qwen-Audio-3.1-ASR-Flash (non-streaming)",
+            "Qwen-Audio-3.1-ASR-Flash（非流式）",
+            "Qwen-Audio-3.1-ASR-Flash（非串流）",
+            "Qwen-Audio-3.1-ASR-Flash（非ストリーミング）",
+            "Qwen-Audio-3.1-ASR-Flash (غير متدفق)",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Qwen-Audio-3.1-ASR-Flash (non-streaming)”",
+            "录音重识别回退：支持，将使用“Qwen-Audio-3.1-ASR-Flash（非流式）”",
+            "錄音重新辨識回退：支援，將使用「Qwen-Audio-3.1-ASR-Flash（非串流）」",
+            "録音の再認識フォールバック：対応済み。「Qwen-Audio-3.1-ASR-Flash（非ストリーミング）」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “Qwen-Audio-3.1-ASR-Flash (غير متدفق)”",
+          ),
+        },
+        {
+          when: { field: "model", equals: "qwen-audio-3.0-asr-flash-streaming" },
+          mode: "mapped_fallback",
+          fallbackModel: "qwen-audio-3.0-asr-flash",
+          fallbackModelLabel: localized(
+            "Qwen-Audio-3.0-ASR-Flash (non-streaming)",
+            "Qwen-Audio-3.0-ASR-Flash（非流式）",
+            "Qwen-Audio-3.0-ASR-Flash（非串流）",
+            "Qwen-Audio-3.0-ASR-Flash（非ストリーミング）",
+            "Qwen-Audio-3.0-ASR-Flash (غير متدفق)",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Qwen-Audio-3.0-ASR-Flash (non-streaming)”",
+            "录音重识别回退：支持，将使用“Qwen-Audio-3.0-ASR-Flash（非流式）”",
+            "錄音重新辨識回退：支援，將使用「Qwen-Audio-3.0-ASR-Flash（非串流）」",
+            "録音の再認識フォールバック：対応済み。「Qwen-Audio-3.0-ASR-Flash（非ストリーミング）」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “Qwen-Audio-3.0-ASR-Flash (غير متدفق)”",
+          ),
+        },
+        {
+          when: {
+            field: "model",
+            in: ["qwen3-asr-flash-realtime", "qwen3-asr-flash-realtime-2026-02-10"],
+          },
+          mode: "mapped_fallback",
+          fallbackModel: "qwen3-asr-flash",
+          fallbackModelLabel: localized(
+            "Qwen3-ASR-Flash (non-streaming)",
+            "Qwen3-ASR-Flash（非流式）",
+            "Qwen3-ASR-Flash（非串流）",
+            "Qwen3-ASR-Flash（非ストリーミング）",
+            "Qwen3-ASR-Flash (غير متدفق)",
+          ),
+          notice: localized(
+            "Recording re-recognition fallback: supported. Will use “Qwen3-ASR-Flash (non-streaming)”",
+            "录音重识别回退：支持，将使用“Qwen3-ASR-Flash（非流式）”",
+            "錄音重新辨識回退：支援，將使用「Qwen3-ASR-Flash（非串流）」",
+            "録音の再認識フォールバック：対応済み。「Qwen3-ASR-Flash（非ストリーミング）」を使用します",
+            "الرجوع لإعادة التعرّف من التسجيل: مدعوم، وسيُستخدم “Qwen3-ASR-Flash (غير متدفق)”",
+          ),
+        },
+        {
+          when: {
+            field: "model",
+            in: [
+              "",
+              "qwen-audio-3.0-asr-flash",
+              "fun-asr-flash-2026-06-15",
+              "qwen-audio-3.1-asr-flash",
+              "qwen3-asr-flash",
+              "qwen3.5-omni-flash",
+              "qwen3.8-omni-flash",
+              "qwen3.5-omni-plus",
+            ],
+          },
+          mode: "direct_file",
+        },
+      ],
+      defaultMode: "unsupported",
+    },
+    hotwordSync: {
+      scopeConfigKeys: ["apiKey", "region", "customEndpoint", "model"],
+      maxWords: 2000,
     },
     configSchema: [
       {
@@ -2043,6 +2717,23 @@ const plugin: AsrPlugin = {
           "موجّه / سياق مخصص (اختياري)",
         ),
       },
+      {
+        key: "dash_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#alibaba-qwen",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#alibaba-qwen",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#alibaba-qwen",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#alibaba-qwen",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -2086,25 +2777,32 @@ const plugin: AsrPlugin = {
     let requestStructure: string;
     if (isOmni) {
       url = resolveChatCompletionsEndpoint(ctx);
-      body = buildOmniRequestBody(model, base64Audio, upload, resolveOmniPrompt(ctx));
+      body = buildOmniRequestBody(
+        model,
+        base64Audio,
+        upload,
+        appendContextPrompt(resolveOmniPrompt(ctx), ctx),
+      );
       requestStructure = "json object keys=model,stream,modalities,messages; messages=system,user(input_audio)";
     } else if (isQwen3FlashModel(model)) {
       url = resolveGenerationEndpoint(ctx);
       headers["X-DashScope-SSE"] = "disable";
-      body = buildQwen3FlashRequestBody(model, base64Audio, upload, prompt, languages);
+      body = buildQwen3FlashRequestBody(model, base64Audio, upload, prompt, languages, ctx);
       requestStructure = "json object keys=model,input,parameters; messages=system?,user(audio); parameters=asr_options";
     } else {
       url = resolveGenerationEndpoint(ctx);
       headers["X-DashScope-SSE"] = "disable";
       body = buildGenerationRequestBody(
+        ctx,
         model,
         base64Audio,
         upload,
         languages,
         readBool(configOf(ctx).keepDialect, false),
         readBool(configOf(ctx).autoPolish, true),
+        getPrecompiledDashVocabularyId(ctx, model),
       );
-      requestStructure = "json object keys=model,input,parameters; messages=input_audio; parameters=format,sample_rate,language_hints?,keep_dialect?,disfluency_removal_enabled?";
+      requestStructure = "json object keys=model,input,parameters; messages=input_text?,input_audio; parameters=format,sample_rate,language_hints?,vocabulary_id?,keep_dialect?,disfluency_removal_enabled?";
     }
 
     let response: HttpResponse;
@@ -2185,6 +2883,10 @@ const plugin: AsrPlugin = {
       return createQwen3RealtimeStreamSession(ctx, emitter, model);
     }
     return createUnsupportedStreamSession(ctx, emitter, model);
+  },
+
+  syncHotwords(ctx: HotwordSyncContext, bridge: HostBridge): Promise<HotwordSyncResult> {
+    return syncDashscopeHotwords(ctx, bridge);
   },
 };
 

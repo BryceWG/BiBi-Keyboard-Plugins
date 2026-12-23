@@ -4,6 +4,9 @@ import type {
   AudioHandle,
   AudioSpecOverride,
   BatchRecognizeResult,
+  HostBridge,
+  HotwordSyncContext,
+  HotwordSyncResult,
   HttpResponse,
   LocalizedText,
   SelectOption,
@@ -13,6 +16,10 @@ import type {
 } from "../../sdk/plugin";
 
 const TENCENT_HOST = "asr.cloud.tencent.com";
+const TENCENT_API_HOST = "asr.tencentcloudapi.com";
+const TENCENT_API_SERVICE = "asr";
+const TENCENT_API_VERSION = "2019-06-14";
+const TENCENT_API_CONTENT_TYPE = "application/json; charset=utf-8";
 const FLASH_PATH_PREFIX = "/asr/flash/v1/";
 const LIVE_PATH_PREFIX = "/asr/v2/";
 const CONTENT_TYPE_OCTET_STREAM = "application/octet-stream";
@@ -20,6 +27,16 @@ const LIVE_END_MESSAGE = '{"type": "end"}';
 const DEFAULT_CATEGORY_ID = "standard_stream";
 const DEFAULT_MODEL_ID = "16k_zh";
 const VAD_CATEGORY_IDS = ["large_stream_2_0", "large_stream_1_0", "standard_stream"];
+const DEFAULT_TENCENT_VOCAB_PREFIX = "asrkb";
+const TENCENT_MAX_HOTWORDS = 1000;
+const TENCENT_DEFAULT_HOTWORD_WEIGHT = 4;
+const TENCENT_MIN_HOTWORD_WEIGHT = 1;
+const TENCENT_MAX_HOTWORD_WEIGHT = 11;
+const TENCENT_MAX_CJK_CHARS = 10;
+const TENCENT_MAX_LATIN_CHARS = 30;
+const TENCENT_VOCAB_LIST_PAGE_SIZE = 100;
+const TENCENT_VOCAB_LIST_MAX_PAGES = 5;
+const TENCENT_SYNC_REQUEST_TIMEOUT_MS = 20000;
 
 function localized(en: string, zhCN: string, zhTW: string, ja: string, ar: string): LocalizedText {
   return {
@@ -51,6 +68,18 @@ function toInt(value: unknown, fallback: number): number {
     }
   }
   return fallback;
+}
+
+function readHostErrorCode(error: unknown): string {
+  try {
+    if (error !== null && typeof error === "object") {
+      const code = (error as { code?: unknown }).code;
+      if (typeof code === "string") return code;
+    }
+  } catch (_) {
+    // Ignore unexpected host error shapes.
+  }
+  return "";
 }
 
 // Labels mirror the existing five-language Tencent resources so migrated profiles keep the
@@ -437,6 +466,15 @@ function hmacSha1Base64(secretKey: string, plainText: string): string {
   return host.crypto.base64Encode(host.crypto.hmacSha1(secretKey, plainText));
 }
 
+function getPrecompiledTencentHotwordId(ctx: AsrSessionContext): string | null {
+  const creds = resolveCredentials(ctx.config);
+  if (creds === null) return null;
+  const raw = ctx.precompiledHotwordId;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function sanitizeText(raw: string, values: string[]): string {
   let out = raw;
   for (const value of values) {
@@ -458,13 +496,16 @@ function buildFlashRequest(
   creds: Credentials,
   engineType: string,
   timestampSeconds: number,
+  hotwordId: string | null,
 ): { url: string; authorization: string } {
-  const query = buildSortedQuery({
+  const params: Record<string, string> = {
     engine_type: engineType,
     secretid: creds.secretId,
     timestamp: String(timestampSeconds),
     voice_format: "wav",
-  });
+  };
+  if (hotwordId !== null && hotwordId.length > 0) params.hotword_id = hotwordId;
+  const query = buildSortedQuery(params);
   const path = `${FLASH_PATH_PREFIX}${creds.appId}`;
   const signaturePlain = `POST${TENCENT_HOST}${path}?${query}`;
   const authorization = hmacSha1Base64(creds.secretKey, signaturePlain);
@@ -479,13 +520,14 @@ function buildLiveWsUrl(
   creds: Credentials,
   vadEnabled: boolean,
   nowMs: number,
+  hotwordId: string | null,
 ): string {
   const timestamp = Math.floor(nowMs / 1000);
   const expired = timestamp + 86400;
   const nonce = 1000000 + Math.floor(Math.random() * 9000000);
   const voiceId = host.crypto.uuid().replace(/-/g, "").toLowerCase();
   const needvad = selection.category.supportsServerVad && vadEnabled ? 1 : 0;
-  const query = buildSortedQuery({
+  const params: Record<string, string> = {
     engine_model_type: selection.model.id,
     expired: String(expired),
     needvad: String(needvad),
@@ -494,7 +536,9 @@ function buildLiveWsUrl(
     timestamp: String(timestamp),
     voice_format: "1",
     voice_id: voiceId,
-  });
+  };
+  if (hotwordId !== null && hotwordId.length > 0) params.hotword_id = hotwordId;
+  const query = buildSortedQuery(params);
   const path = `${LIVE_PATH_PREFIX}${creds.appId}`;
   const signaturePlain = `${TENCENT_HOST}${path}?${query}`;
   const signature = hmacSha1Base64(creds.secretKey, signaturePlain);
@@ -545,6 +589,413 @@ function parseFlashResult(body: string): string | null {
   }
 }
 
+interface TencentWordWeight {
+  Word: string;
+  Weight: number;
+}
+
+interface TencentApiFailure {
+  ok: false;
+  code: string;
+  message: string;
+  retryable: boolean;
+  authFailure: boolean;
+}
+
+type TencentApiResult =
+  | { ok: true; response: Record<string, unknown> }
+  | TencentApiFailure;
+
+function hotwordSyncError(code: string, message: string, retryable: boolean): HotwordSyncResult {
+  return {
+    status: "not_applicable",
+    vocabId: null,
+    error: {
+      code: code.slice(0, 64) || "SYNC_FAILED",
+      message: message.slice(0, 200),
+      retryable,
+    },
+  };
+}
+
+function normalizeSyncErrorCode(value: unknown, fallback: string): string {
+  const text = readDirectText(value).trim();
+  return (text.length > 0 ? text : fallback).slice(0, 64);
+}
+
+function isRetryableSyncHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function classifyTencentFailure(
+  rawCode: unknown,
+  rawMessage: string,
+  secrets: string[],
+  httpStatus?: number,
+): TencentApiFailure {
+  const code = normalizeSyncErrorCode(
+    rawCode,
+    httpStatus !== undefined ? `HTTP_${httpStatus}` : "API_ERROR",
+  );
+  const safeMessage = sanitizeText(rawMessage.trim(), secrets);
+  const message = safeMessage.length > 0
+    ? `Tencent hotword sync failed: ${safeMessage}`
+    : `Tencent hotword sync failed: ${code}`;
+  if (httpStatus !== undefined) {
+    return {
+      ok: false,
+      code,
+      message,
+      retryable: isRetryableSyncHttpStatus(httpStatus),
+      authFailure: httpStatus === 401 || httpStatus === 403,
+    };
+  }
+  const lower = code.toLowerCase();
+  return {
+    ok: false,
+    code,
+    message,
+    retryable:
+      lower.startsWith("internalerror") ||
+      lower.startsWith("requestlimitexceeded"),
+    authFailure:
+      lower.startsWith("authfailure") ||
+      lower.startsWith("unauthorizedoperation"),
+  };
+}
+
+function mapTencentHostFailure(error: unknown): TencentApiFailure {
+  const code = normalizeSyncErrorCode(readHostErrorCode(error), "HOST_ERROR");
+  let message = "Tencent hotword sync request failed";
+  if (code === "TIMEOUT") message = "Tencent hotword sync request timed out";
+  else if (code === "NETWORK_ERROR") message = "Tencent hotword sync network request failed";
+  else if (code === "DOMAIN_NOT_ALLOWED") message = "Request host is not allowed by plugin manifest";
+  else if (code === "INVALID_URL") message = "Invalid HTTP(S) URL";
+  else if (code === "CANCELED") message = "Tencent hotword sync request canceled";
+  return {
+    ok: false,
+    code,
+    message,
+    retryable: code === "TIMEOUT" || code === "NETWORK_ERROR",
+    authFailure: false,
+  };
+}
+
+function tencentApiFailureResult(failure: TencentApiFailure): HotwordSyncResult {
+  return hotwordSyncError(failure.code, failure.message, failure.retryable);
+}
+
+function sha256Hex(value: string, bridge: HostBridge): string {
+  return bridge.crypto.hexEncode(bridge.crypto.sha256(value));
+}
+
+function buildTencentAuthorization(
+  secretId: string,
+  secretKey: string,
+  timestamp: number,
+  payload: string,
+  bridge: HostBridge,
+): string {
+  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+  const canonicalRequest = [
+    "POST",
+    "/",
+    "",
+    `content-type:${TENCENT_API_CONTENT_TYPE}`,
+    `host:${TENCENT_API_HOST}`,
+    "",
+    "content-type;host",
+    sha256Hex(payload, bridge),
+  ].join("\n");
+  const credentialScope = `${date}/${TENCENT_API_SERVICE}/tc3_request`;
+  const stringToSign = [
+    "TC3-HMAC-SHA256",
+    String(timestamp),
+    credentialScope,
+    sha256Hex(canonicalRequest, bridge),
+  ].join("\n");
+  const secretDate = bridge.crypto.hmacSha256("TC3" + secretKey, date);
+  const secretService = bridge.crypto.hmacSha256(secretDate, TENCENT_API_SERVICE);
+  const secretSigning = bridge.crypto.hmacSha256(secretService, "tc3_request");
+  const signature = bridge.crypto.hexEncode(
+    bridge.crypto.hmacSha256(secretSigning, stringToSign),
+  );
+  return `TC3-HMAC-SHA256 Credential=${secretId}/${credentialScope}, ` +
+    `SignedHeaders=content-type;host, Signature=${signature}`;
+}
+
+async function callTencentAsrVocabApi(
+  creds: Credentials,
+  action: string,
+  payload: Record<string, unknown>,
+  bridge: HostBridge,
+): Promise<TencentApiResult> {
+  const body = JSON.stringify(payload);
+  let timestamp: number;
+  let authorization: string;
+  try {
+    timestamp = Math.floor(Date.now() / 1000);
+    authorization = buildTencentAuthorization(
+      creds.secretId,
+      creds.secretKey,
+      timestamp,
+      body,
+      bridge,
+    );
+  } catch (_) {
+    return {
+      ok: false,
+      code: "SIGN_FAILED",
+      message: "Failed to sign Tencent Cloud request",
+      retryable: false,
+      authFailure: false,
+    };
+  }
+  let response: HttpResponse;
+  try {
+    response = await bridge.http.request({
+      url: `https://${TENCENT_API_HOST}/`,
+      method: "POST",
+      headers: {
+        Authorization: authorization,
+        "Content-Type": TENCENT_API_CONTENT_TYPE,
+        "X-TC-Action": action,
+        "X-TC-Timestamp": String(timestamp),
+        "X-TC-Version": TENCENT_API_VERSION,
+      },
+      textBody: body,
+      timeoutMs: TENCENT_SYNC_REQUEST_TIMEOUT_MS,
+      logModel: TENCENT_API_SERVICE,
+      logRequestStructure: `action=${action}; json body (vocab payload omitted)`,
+    });
+  } catch (error) {
+    return mapTencentHostFailure(error);
+  }
+  const secrets = [creds.appId, creds.secretId, creds.secretKey];
+  if (!response.ok) {
+    let code = `HTTP_${response.status}`;
+    let message = "";
+    try {
+      const parsedFailure: unknown = JSON.parse(response.text);
+      if (isRecord(parsedFailure) && isRecord(parsedFailure.Response)) {
+        const error = parsedFailure.Response.Error;
+        if (isRecord(error)) {
+          code = readDirectText(error.Code).trim() || code;
+          message = readDirectText(error.Message).trim();
+        }
+      }
+    } catch (_) {
+      // Fall through to the bounded response hint below.
+    }
+    if (message.length === 0) {
+      message = sanitizeText(response.text, secrets).trim() || `HTTP ${response.status}`;
+    }
+    return classifyTencentFailure(code, message, secrets, response.status);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.text);
+  } catch (_) {
+    return {
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "Tencent Cloud returned invalid JSON",
+      retryable: true,
+      authFailure: false,
+    };
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.Response)) {
+    return {
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "Tencent Cloud returned an invalid response",
+      retryable: true,
+      authFailure: false,
+    };
+  }
+  const apiResponse = parsed.Response;
+  const error = isRecord(apiResponse.Error) ? apiResponse.Error : null;
+  if (error !== null) {
+    const code = readDirectText(error.Code).trim() || "API_ERROR";
+    const message = readDirectText(error.Message).trim() || "Tencent Cloud API error";
+    try {
+      bridge.http.markBusinessError(
+        response.requestId,
+        code,
+        sanitizeText(message, secrets),
+      );
+    } catch (_) {
+      // API Log business-error marking is best effort.
+    }
+    return classifyTencentFailure(code, message, secrets);
+  }
+  return { ok: true, response: apiResponse };
+}
+
+function normalizeTencentHotwordText(raw: unknown): string {
+  return readDirectText(raw).replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ");
+}
+
+function isValidTencentHotword(text: string): boolean {
+  if (text.length === 0) return false;
+  for (let index = 0; index < text.length; index++) {
+    if (text.charCodeAt(index) > 0x7f) {
+      return text.length <= TENCENT_MAX_CJK_CHARS;
+    }
+  }
+  return text.length <= TENCENT_MAX_LATIN_CHARS;
+}
+
+function normalizeTencentWordWeights(items: unknown): TencentWordWeight[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const seen = new Set<string>();
+  const result: TencentWordWeight[] = [];
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    const text = normalizeTencentHotwordText(item.word);
+    if (!isValidTencentHotword(text)) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    let weight = TENCENT_DEFAULT_HOTWORD_WEIGHT;
+    const rawWeight = item.weight;
+    if (typeof rawWeight === "number" && Number.isFinite(rawWeight)) {
+      weight = Math.trunc(rawWeight);
+    }
+    weight = Math.min(
+      TENCENT_MAX_HOTWORD_WEIGHT,
+      Math.max(TENCENT_MIN_HOTWORD_WEIGHT, weight),
+    );
+    seen.add(key);
+    result.push({ Word: text, Weight: weight });
+  }
+  result.sort((left, right) => {
+    const a = left.Word.toLowerCase();
+    const b = right.Word.toLowerCase();
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  return result.slice(0, TENCENT_MAX_HOTWORDS);
+}
+
+function resolveTencentVocabPrefix(raw: unknown): string {
+  const trimmed = readDirectText(raw).trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_TENCENT_VOCAB_PREFIX;
+}
+
+async function findTencentVocabIdByName(
+  creds: Credentials,
+  name: string,
+  bridge: HostBridge,
+): Promise<{ ok: true; id: string | null } | TencentApiFailure> {
+  let offset = 0;
+  for (let page = 0; page < TENCENT_VOCAB_LIST_MAX_PAGES; page++) {
+    const listed = await callTencentAsrVocabApi(
+      creds,
+      "GetAsrVocabList",
+      { Offset: offset, Limit: TENCENT_VOCAB_LIST_PAGE_SIZE },
+      bridge,
+    );
+    if (!listed.ok) return listed;
+    const rawList = listed.response.VocabList;
+    if (!Array.isArray(rawList)) return { ok: true, id: null };
+    for (const item of rawList) {
+      if (!isRecord(item)) continue;
+      if (readDirectText(item.Name) !== name) continue;
+      const vocabId = readDirectText(item.VocabId).trim();
+      if (vocabId.length > 0) return { ok: true, id: vocabId };
+    }
+    offset += rawList.length;
+    if (
+      rawList.length < TENCENT_VOCAB_LIST_PAGE_SIZE ||
+      offset >= toInt(listed.response.TotalCount, 0)
+    ) {
+      return { ok: true, id: null };
+    }
+  }
+  return { ok: true, id: null };
+}
+
+async function syncTencentHotwords(
+  ctx: HotwordSyncContext,
+  bridge: HostBridge,
+): Promise<HotwordSyncResult> {
+  const creds = resolveCredentials(ctx.config);
+  if (creds === null) {
+    return { status: "not_applicable", vocabId: null };
+  }
+  try {
+    const wordWeights = normalizeTencentWordWeights(ctx.hotwords);
+    const previousVocabId = readDirectText(ctx.previousVocabId).trim();
+    if (wordWeights.length === 0) {
+      if (previousVocabId.length === 0) {
+        return { status: "deleted", vocabId: null };
+      }
+      const deleted = await callTencentAsrVocabApi(
+        creds,
+        "DeleteAsrVocab",
+        { VocabId: previousVocabId },
+        bridge,
+      );
+      if (!deleted.ok) return tencentApiFailureResult(deleted);
+      return { status: "deleted", vocabId: null };
+    }
+
+    const prefix = resolveTencentVocabPrefix(ctx.vocabNamePrefix);
+    const scopeKey = readDirectText(ctx.scopeKey).trim();
+    const vocabName = `${prefix}_${scopeKey}`;
+
+    if (previousVocabId.length > 0) {
+      const updated = await callTencentAsrVocabApi(
+        creds,
+        "UpdateAsrVocab",
+        { VocabId: previousVocabId, WordWeights: wordWeights },
+        bridge,
+      );
+      if (updated.ok) {
+        return { status: "synced", vocabId: previousVocabId };
+      }
+      if (updated.retryable || updated.authFailure) {
+        return tencentApiFailureResult(updated);
+      }
+    }
+
+    const existing = await findTencentVocabIdByName(creds, vocabName, bridge);
+    if (!existing.ok) return tencentApiFailureResult(existing);
+    if (existing.id !== null) {
+      const updated = await callTencentAsrVocabApi(
+        creds,
+        "UpdateAsrVocab",
+        { VocabId: existing.id, WordWeights: wordWeights },
+        bridge,
+      );
+      if (!updated.ok) return tencentApiFailureResult(updated);
+      return { status: "synced", vocabId: existing.id };
+    }
+
+    const created = await callTencentAsrVocabApi(
+      creds,
+      "CreateAsrVocab",
+      {
+        Name: vocabName,
+        Description: "asrkb hotwords",
+        WordWeights: wordWeights,
+      },
+      bridge,
+    );
+    if (!created.ok) return tencentApiFailureResult(created);
+    const vocabId = readDirectText(created.response.VocabId).trim();
+    if (vocabId.length === 0) {
+      return hotwordSyncError(
+        "INVALID_RESPONSE",
+        "Tencent Cloud did not return a VocabId",
+        true,
+      );
+    }
+    return { status: "synced", vocabId };
+  } catch (error) {
+    return tencentApiFailureResult(mapTencentHostFailure(error));
+  }
+}
+
 const plugin: AsrPlugin = {
   manifest: {
     id: "tencent",
@@ -556,17 +1007,48 @@ const plugin: AsrPlugin = {
       "Tencent Cloud ASR（音声ファイル認識高速版とリアルタイム WebSocket ストリーミング）。",
       "Tencent Cloud ASR (التعرف على الملفات الصوتية السريع وبث WebSocket الفوري).",
     ),
-    version: "1.0.0",
+    version: "1.2.0",
     minApiVersion: 1,
     tags: ["online", "streaming", "non_streaming", "accurate"],
-    capabilities: ["batch", "streaming", "backup_candidate"],
-    allowedDomains: [TENCENT_HOST],
+    capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "precompiled_hotwords"],
+    allowedDomains: [TENCENT_HOST, TENCENT_API_HOST],
     batchAudioFormat: "wav_16k_mono",
     streamSampleRate: 16000,
     streamFrameMs: 200,
     logRedaction: {
       redactPath: true,
       sensitiveHeaders: ["authorization"],
+    },
+    recordedAudioReplay: {
+      rules: [
+        {
+          when: { field: "engineType", equals: "Hy-ASR-3.0-preview" },
+          mode: "replay_stream",
+        },
+        {
+          when: {
+            field: "engineCategory",
+            in: ["hy_stream", "large_stream_2_0", "large_stream_1_0", "standard_stream"],
+          },
+          mode: "replay_stream",
+        },
+        {
+          when: {
+            field: "engineCategory",
+            in: ["large_file", "standard_file"],
+          },
+          mode: "direct_file",
+        },
+        {
+          when: { field: "engineType", equals: "16k_zh-PY" },
+          mode: "direct_file",
+        },
+      ],
+      defaultMode: "replay_stream",
+    },
+    hotwordSync: {
+      scopeConfigKeys: ["appId", "secretId", "secretKey"],
+      maxWords: 1000,
     },
     configSchema: [
       {
@@ -635,6 +1117,23 @@ const plugin: AsrPlugin = {
           ),
         },
       },
+      {
+        key: "tencent_get_key_guide",
+        type: "action_link",
+        url: {
+          default: "https://bibi.brycewg.com/docs/en/getting-started/asr-providers#tencent-cloud-asr",
+          "zh-CN": "https://bibi.brycewg.com/docs/getting-started/asr-providers#tencent-cloud-asr",
+          "zh-TW": "https://bibi.brycewg.com/docs/getting-started/asr-providers#tencent-cloud-asr",
+          zh: "https://bibi.brycewg.com/docs/getting-started/asr-providers#tencent-cloud-asr",
+        },
+        label: {
+          default: "View Configuration Guide",
+          "zh-CN": "去查看配置教程",
+          "zh-TW": "去查看配置教學",
+          ja: "設定ガイドを表示",
+          ar: "عرض دليل الإعداد",
+        },
+      },
     ],
   },
 
@@ -665,7 +1164,12 @@ const plugin: AsrPlugin = {
     const timestampSeconds = Math.floor(Date.now() / 1000);
     let requestInfo: { url: string; authorization: string };
     try {
-      requestInfo = buildFlashRequest(creds, engineType, timestampSeconds);
+      requestInfo = buildFlashRequest(
+        creds,
+        engineType,
+        timestampSeconds,
+        getPrecompiledTencentHotwordId(ctx),
+      );
     } catch (_) {
       return {
         error: {
@@ -686,7 +1190,7 @@ const plugin: AsrPlugin = {
         },
         rawAudioHandle: audio,
         logModel: engineType,
-        logRequestStructure: "POST asr/flash/v1 binary wav body, query=engine_type,voice_format,timestamp,secretid",
+        logRequestStructure: "POST asr/flash/v1 binary wav body, query=engine_type,voice_format,timestamp,secretid,hotword_id?",
       });
     } catch (_) {
       return {
@@ -744,6 +1248,7 @@ const plugin: AsrPlugin = {
     let canceled = false;
     let finishing = false;
     let endSent = false;
+    let finalReceived = false;
     let finalDelivered = false;
     let finishResolver: (() => void) | null = null;
     let finishPromise: Promise<void> | null = null;
@@ -888,6 +1393,7 @@ const plugin: AsrPlugin = {
       }
       handleSliceMessage(parsed);
       if (isFinal) {
+        finalReceived = true;
         const result = isRecord(parsed.result) ? parsed.result : null;
         const finalText = result !== null ? readDirectText(result.voice_text_str) : "";
         if (finalText.trim().length > 0) accumulatedText = finalText;
@@ -897,23 +1403,29 @@ const plugin: AsrPlugin = {
       }
     }
 
-    function handleSocketError(_message: string): void {
+    function handleSocketError(message: string): void {
       if (terminal || canceled) return;
-      if (accumulatedText.length > 0) {
-        finishSuccess(accumulatedText);
-      } else {
-        finishFailure("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED", "ws_error");
-      }
+      if (finalReceived || finalDelivered) return;
+      const detail = sanitizeText(message.trim(), errorSecrets);
+      finishFailure(
+        detail.length > 0 ? `WebSocket connection failed: ${detail}` : "WebSocket connection failed",
+        "WEBSOCKET_CONNECT_FAILED",
+        "ws_error",
+      );
     }
 
-    function handleSocketClose(_code: number, _reason: string): void {
+    function handleSocketClose(_code: number, reason: string): void {
       if (terminal || canceled) return;
       ws = null;
-      if (accumulatedText.length > 0) {
-        finishSuccess(accumulatedText);
-      } else {
-        finishSuccess("");
-      }
+      if (finalReceived || finalDelivered) return;
+      const detail = sanitizeText(reason.trim(), errorSecrets);
+      const suffix = detail.length > 0 ? `: ${detail}` : "";
+      const phase = finishing ? " while finishing" : "";
+      finishFailure(
+        `WebSocket closed before final result${phase}${suffix}`,
+        "closed_without_final",
+        "closed_without_final",
+      );
     }
 
     function sendEnd(): void {
@@ -940,7 +1452,13 @@ const plugin: AsrPlugin = {
         }
         let liveUrl: string;
         try {
-          liveUrl = buildLiveWsUrl(selection, creds, vadEnabled, Date.now());
+          liveUrl = buildLiveWsUrl(
+            selection,
+            creds,
+            vadEnabled,
+            Date.now(),
+            getPrecompiledTencentHotwordId(ctx),
+          );
         } catch (_) {
           emitErrorOnce("Failed to sign Tencent Cloud WebSocket URL", "INVALID_URL");
           return;
@@ -1003,6 +1521,10 @@ const plugin: AsrPlugin = {
         closeClient(1000, "cancel");
       },
     };
+  },
+
+  syncHotwords(ctx: HotwordSyncContext, bridge: HostBridge): Promise<HotwordSyncResult> {
+    return syncTencentHotwords(ctx, bridge);
   },
 };
 
