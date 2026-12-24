@@ -176,6 +176,9 @@ function buildMarketEntry(artifact, manifest, bundledIcon, baseUrl) {
     tags: manifest.tags ?? [],
     capabilities: manifest.capabilities,
   };
+  if (manifest.releaseNotes !== undefined) {
+    entry.releaseNotes = manifest.releaseNotes;
+  }
   const icon = resolveMarketIcon(manifest, bundledIcon);
   if (icon !== undefined) entry.icon = icon;
   entry.scriptUrl = baseUrl

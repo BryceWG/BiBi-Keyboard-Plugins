@@ -151,6 +151,9 @@ export function validateManifest(manifest, label = "manifest") {
   if ("description" in manifest) {
     validateLocalized(manifest.description, `${root}.description`, false);
   }
+  if ("releaseNotes" in manifest) {
+    validateLocalizedReleaseNotes(manifest.releaseNotes, `${root}.releaseNotes`);
+  }
   if ("author" in manifest && typeof manifest.author !== "string") {
     fail(`${root}.author`, "must be a string");
   }
@@ -966,6 +969,17 @@ function validateLocalized(value, path, requireVisible) {
     if (key === "default") continue;
     if (key.trim().length === 0) fail(path, "localized text language key must not be blank");
     if (typeof item !== "string") fail(`${path}.translations`, "must be a string");
+  }
+}
+
+function validateLocalizedReleaseNotes(value, path) {
+  validateLocalized(value, path, true);
+  const entries = typeof value === "string" ? [[path, value]] : Object.entries(value);
+  for (const [key, item] of entries) {
+    const itemPath = key === path ? path : `${path}.${key}`;
+    const trimmed = item.trim();
+    if (trimmed.length === 0) fail(itemPath, "must not be blank");
+    if (trimmed.length > 1000) fail(itemPath, "must be at most 1000 characters");
   }
 }
 

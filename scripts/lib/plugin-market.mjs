@@ -90,6 +90,17 @@ function validateLocalized(value, path, requireVisible) {
   }
 }
 
+function validateLocalizedReleaseNotes(value, path) {
+  validateLocalized(value, path, true);
+  const entries = typeof value === "string" ? [[path, value]] : Object.entries(value);
+  for (const [key, item] of entries) {
+    const itemPath = key === path ? path : `${path}.${key}`;
+    const trimmed = item.trim();
+    if (trimmed.length === 0) fail(itemPath, "must not be blank");
+    if (trimmed.length > 1000) fail(itemPath, "must be at most 1000 characters");
+  }
+}
+
 function validateHttpsUrl(value, path) {
   const message = "must be a valid HTTPS URL without credentials or fragment";
   if (typeof value !== "string") fail(path, message);
@@ -268,6 +279,9 @@ export function validateMarketIndex(index, label = "market-index.json") {
       `${entryPath}.description`,
       true,
     );
+    if ("releaseNotes" in entry) {
+      validateLocalizedReleaseNotes(entry.releaseNotes, `${entryPath}.releaseNotes`);
+    }
     expectString(required(entry, "author", `${entryPath}.author`), `${entryPath}.author`);
 
     const tags = expectArray(required(entry, "tags", `${entryPath}.tags`), `${entryPath}.tags`);

@@ -177,6 +177,13 @@ const plugin: AsrPlugin = {
       "OpenRouter 音声認識（HTTP ファイル文字起こしと Alpha Realtime WebSocket ストリーミング対応）。",
       "التعرّف على الكلام عبر OpenRouter (نسخ HTTP والبث الفوري عبر Alpha Realtime WebSocket).",
     ),
+    releaseNotes: l(
+      "Added OpenRouter Alpha Realtime WebSocket streaming recognition (defaulting to inworld/inworld-stt-1.5-realtime and other realtime models) and a single-plugin update source.",
+      "新增 OpenRouter Alpha Realtime WebSocket 实时流式识别（默认 inworld/inworld-stt-1.5-realtime 等实时模型），并支持单插件更新源。",
+      "新增 OpenRouter Alpha Realtime WebSocket 即時串流辨識（預設 inworld/inworld-stt-1.5-realtime 等即時模型），並支援單外掛更新來源。",
+      "OpenRouter Alpha Realtime WebSocket によるリアルタイムストリーミング認識（デフォルトは inworld/inworld-stt-1.5-realtime などのリアルタイムモデル）と単一プラグイン更新元を追加しました。",
+      "إضافة التعرّف الفوري عبر OpenRouter Alpha Realtime WebSocket (باستخدام inworld/inworld-stt-1.5-realtime افتراضياً وطرازات فورية أخرى) ومصدر تحديث مباشر للإضافة.",
+    ),
     updateUrl: "https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/openrouter.bibi-asr.js",
     version: "1.1.0",
     minApiVersion: 1,

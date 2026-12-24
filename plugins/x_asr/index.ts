@@ -64,6 +64,13 @@ const plugin: LocalSherpaPlugin = {
       "X-ASR による中国語・英語オフラインストリーミング音声認識（リアルタイムプレビュー対応）。",
       "تعرّف على الكلام الصيني / الإنجليزي دون اتصال عبر X-ASR مع معاينة فورية.",
     ),
+    releaseNotes: l(
+      "Added X-ASR INT8 quantized model variant (~162 MB, significantly lower storage usage) and a single-plugin update source.",
+      "新增 X-ASR INT8 量化模型变体（约 162 MB，大幅降低存储占用），并支持单插件更新源。",
+      "新增 X-ASR INT8 量化模型變體（約 162 MB，大幅降低儲存空間佔用），並支援單外掛更新來源。",
+      "X-ASR INT8 量子化モデルバリアント（約 162 MB、ストレージ使用量を大幅削減）と単一プラグイン更新元を追加しました。",
+      "إضافة نسخة نموذج X-ASR INT8 الكمّية (حوالي 162 MB مع تقليل كبير لمساحة التخزين) ومصدر تحديث مباشر للإضافة.",
+    ),
     author: "BiBi-Keyboard",
     updateUrl: "https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/x_asr.bibi-asr.js",
     version: "1.1.0",

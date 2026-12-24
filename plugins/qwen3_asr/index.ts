@@ -63,6 +63,13 @@ const plugin: LocalSherpaPlugin = {
       "Qwen3-ASR 0.6B / 1.7B およびファインチューン版 Rumble 2 Flash によるオフライン音声認識（ルールベース ITN 対応）。",
       "تعرّف على الكلام دون اتصال عبر Qwen3-ASR 0.6B / 1.7B ونسخة Rumble 2 Flash المضبوطة مع ITN قائم على القواعد.",
     ),
+    releaseNotes: l(
+      "Added Rumble 2 Flash fine-tuned model and its INT8 quantized variant (~2.3 GB / 628 MB), plus a single-plugin update source.",
+      "新增 Rumble 2 Flash 微调模型及 INT8 量化变体（约 2.3 GB / 628 MB），并支持单插件更新源。",
+      "新增 Rumble 2 Flash 微調模型及 INT8 量化變體（約 2.3 GB / 628 MB），並支援單外掛更新來源。",
+      "Rumble 2 Flash ファインチューン版と INT8 量子化バリアント（約 2.3 GB / 628 MB）に加え、単一プラグイン更新元を追加しました。",
+      "إضافة نموذج Rumble 2 Flash المضبوط ونسخته الكمّية INT8 (حوالي 2.3 GB / 628 MB)، إضافةً إلى مصدر تحديث مباشر للإضافة.",
+    ),
     author: "BiBi-Keyboard",
     updateUrl: "https://brycewg.github.io/BiBi-Keyboard-Plugins/plugins/qwen3_asr.bibi-asr.js",
     version: "1.1.0",

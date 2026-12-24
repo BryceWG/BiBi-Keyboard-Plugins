@@ -10,6 +10,10 @@ Quick reference distilled from `sdk/plugin.d.ts`, `scripts/lib/plugin-manifest.m
 - `minApiVersion`: Must equal `1`.
 - `runtime`: `"js"` (default) or `"local_sherpa"`.
 - `name`: Required `LocalizedText`; `default` must be non-blank.
+- `description` (optional): `LocalizedText` (string or `{ default, [langTag]: string }`).
+- `releaseNotes` (optional): `LocalizedText` summarizing only the current version's changes (not a
+  full changelog); every provided language must be non-blank after trimming and ≤ 1000 characters.
+  Copied into `market-index.json` entries when present and omitted otherwise.
 - `icon` (optional): HTTPS URL string or `{ light: string, dark?: string }`; no credentials, no
   `#fragment`, ≤ 2048 chars; host accepts PNG/WebP up to 256 KiB.
 - `updateUrl` (optional): HTTPS URL without credentials or `#fragment`.
@@ -179,6 +183,7 @@ Common `OfflineModelConfig` targets:
       "runtime": "js",
       "name": { "default": "Example ASR", "zh-CN": "示例语音识别" },
       "description": { "default": "Description.", "zh-CN": "简介。" },
+      "releaseNotes": { "default": "Current version highlights.", "zh-CN": "当前版本更新说明。" },
       "author": "AuthorName",
       "tags": ["online", "non_streaming"],
       "capabilities": ["batch", "backup_candidate"],
@@ -191,5 +196,7 @@ Common `OfflineModelConfig` targets:
 }
 ```
 
+`releaseNotes` is optional in market entries; `build:market` copies it from `manifest.releaseNotes`,
+omits it when undeclared, and validates that each language value is non-blank and ≤ 1000 characters.
 For `local_sherpa` entries, also include `requiresSherpaFamily` and `requiresSherpaFamilyClass`.
 `plugins` must be sorted by `id` with unique IDs.

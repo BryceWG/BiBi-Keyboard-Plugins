@@ -300,6 +300,8 @@ export interface PluginManifest {
   legacyIds?: string[];
   name: LocalizedText;
   description?: LocalizedText;
+  /** 可选：当前版本的简明更新说明（非全量历史日志） */
+  releaseNotes?: LocalizedText;
   author?: string;
   homepage?: string;
   /** 可选：稳定的 HTTPS `.bibi-asr.js` 下载直链；更新检查要求同插件 ID 且 SemVer 严格更新 */

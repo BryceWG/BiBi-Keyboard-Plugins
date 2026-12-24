@@ -29,7 +29,11 @@ AI authoring skill for **BiBi Keyboard (说点啥)**.
 - **Icons**: Built-in and extension icons are bundled from `@lobehub/icons-static-webp` or
   `icons/custom/*.webp`; plugins can also declare remote HTTPS `manifest.icon` URLs.
 - **Single-plugin update checks**: Supported via optional HTTPS `manifest.updateUrl` (currently
-  declared on `cohere_nano` and `mistral`; the 21 built-in plugins leave `updateUrl` unset).
+  declared on `openrouter`, `x_asr`, `qwen3_asr`, `cohere_nano`, and `mistral`; other built-in
+  plugins leave `updateUrl` unset).
+- **Release notes**: Optional localized `manifest.releaseNotes` provides a concise current-version
+  update summary (per-language non-blank text, ≤ 1000 characters) and is copied into
+  `market-index.json` when declared.
 
 ## Repository Layout
 
@@ -111,7 +115,10 @@ npm run check                     # Full check: typecheck + build + build:standa
    `standalone/cohere_nano/index.ts` as a reference for `local_sherpa` plugins), keeping `<id>`
    identical to `manifest.id`.
 2. Add localized `name` / `description` / field labels (`default` + `zh-CN` at minimum; `zh-TW`,
-   `ja`, and `ar` recommended) and configure `allowedDomains` + `logRedaction`.
+   `ja`, and `ar` recommended) and configure `allowedDomains` + `logRedaction`. Optionally add
+   `manifest.releaseNotes` to summarize the current version's changes (each language non-blank,
+   ≤ 1000 characters; not a full changelog); it is copied into `market-index.json` when declared and
+   omitted otherwise.
 3. Optionally map a brand icon in `scripts/lib/builtin-icons.mjs` (from `@lobehub/icons-static-webp`
    or a 256×256 WebP in `icons/custom/<id>.webp`) or set a remote HTTPS `manifest.icon`.
 4. Run `npm run check` and verify the generated `.bibi-asr.js` on a real device via the in-app
@@ -142,6 +149,10 @@ dist-market/
   plugins/<id>.bibi-asr.js       # Stable single-file plugin scripts
   icons/<file>.webp              # Bundled WebP icons
 ```
+
+Plugin entries in `market-index.json` may include an optional localized `releaseNotes` copied from
+`manifest.releaseNotes`; plugins without it omit the field, and each provided language must be
+non-blank and ≤ 1000 characters.
 
 Pushing to `main` triggers `.github/workflows/publish-market.yml`, which runs `npm run check`,
 rebuilds `dist-market/` with a UTC `--updated-at` timestamp, and deploys it to GitHub Pages. To

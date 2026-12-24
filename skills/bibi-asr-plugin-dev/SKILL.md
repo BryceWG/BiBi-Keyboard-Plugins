@@ -50,7 +50,9 @@ browser globals exist:
 
 1. **Identity & localization**: Set `id`, `version` (strict SemVer), `minApiVersion: 1`, `name`,
    `description`, and `author`. Provide at least `default` (English) and `"zh-CN"` (`"zh-TW"`,
-   `"ja"`, `"ar"` recommended for official submissions).
+   `"ja"`, `"ar"` recommended for official submissions). Optionally add `releaseNotes`
+   (`LocalizedText`) with a concise summary of only the current version's changes (not a full
+   changelog); every provided language must be non-blank and ≤ 1000 characters.
 2. **Capabilities & tags**:
    - `capabilities` drives host routing:
      - `"batch"` → JS plugin **must** export `recognize(audio, ctx)`.
@@ -79,12 +81,16 @@ browser globals exist:
    - Every field referenced in `visibleWhen`, `nativeVoiceEdit.when`, `recordedAudioReplay.rules`,
      or `hotwordSync` **must** exist in `configSchema`.
    - Provide sensible `defaultValue` for `select`, `switch`, `int`, and `slider` fields.
-5. **Icon & update URL (optional)**:
+5. **Icon, update URL & release notes (optional)**:
    - `icon`: HTTPS URL string or `{ light, dark? }` (PNG/WebP, ≤ 256 KiB, no credentials/fragment,
      ≤ 2048 chars). For official repo plugins, prefer mapping `@lobehub/icons-static-webp` or
      adding a 256×256 WebP in `icons/custom/<id>.webp` via `scripts/lib/builtin-icons.mjs`.
    - `updateUrl`: Stable HTTPS `.bibi-asr.js` URL for extension plugins (leave unset for built-in
      `plugins/`).
+   - `releaseNotes`: `LocalizedText` carrying a concise current-version update summary (not a full
+     changelog). Every language value must be non-blank after trimming and ≤ 1000 characters;
+     `default` + `zh-CN` is the minimum (`zh-TW`, `ja`, and `ar` recommended for official plugins).
+     `build:market` copies it into `market-index.json` when present and omits the field otherwise.
 
 ### Step B: Implement Recognition Hooks
 
@@ -151,4 +157,5 @@ Then verify on an Android device:
 - [ ] Declared `capabilities` match actual behavior (do not claim `hotwords` or `context_prompt` if the default model ignores them).
 - [ ] Streaming `onClose` never turns abnormal disconnects into empty final text; terminal events fire at most once.
 - [ ] `local_sherpa` plugins export no online hooks and include `omitIfBlank: true` on optional hotword/string bindings.
+- [ ] `releaseNotes` (if present) is concise current-version text with every language non-blank and ≤ 1000 characters.
 - [ ] `npm run check` passes with zero errors.
