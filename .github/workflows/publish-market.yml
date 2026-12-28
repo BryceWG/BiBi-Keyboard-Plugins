@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -37,8 +37,70 @@ jobs:
       - name: Build and validate plugins
         run: npm run check
 
-      - name: Build market with release timestamp
-        run: node scripts/build-market.mjs --updated-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Build market and release assets with shared timestamp
+        run: |
+          set -euo pipefail
+          UPDATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          node scripts/build-market.mjs --updated-at "$UPDATED_AT"
+          node scripts/build-market.mjs --release --updated-at "$UPDATED_AT"
+
+      - name: Ensure plugins-latest release exists and verify version bumps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view plugins-latest >/dev/null 2>&1; then
+            previous_dir="$(mktemp -d)"
+            if gh release download plugins-latest --pattern market-index.json --dir "$previous_dir" --clobber; then
+              if [ -f "$previous_dir/market-index.json" ]; then
+                node scripts/verify-release-versions.mjs "$previous_dir/market-index.json" dist-release/market-index.json
+              else
+                echo "plugins-latest has no downloadable market-index.json; skipping version check."
+              fi
+            else
+              echo "plugins-latest has no market-index.json asset yet; skipping version check."
+            fi
+            rm -rf "$previous_dir"
+          else
+            gh release create plugins-latest \
+              --title "BiBi Official Plugins (Latest)" \
+              --notes "Official BiBi Keyboard ASR plugins (auto-updated from main)."
+          fi
+
+      - name: Upload plugin scripts and icons
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          gh release upload plugins-latest dist-release/*.bibi-asr.js dist-release/icon-*.webp --clobber
+
+      - name: Upload market index last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload plugins-latest dist-release/market-index.json --clobber
+
+      - name: Remove stale release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets_file="$(mktemp)"
+          gh release view plugins-latest --json assets -q '.assets[].name' > "$assets_file"
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            case "$name" in
+              *.bibi-asr.js|icon-*.webp) ;;
+              *) continue ;;
+            esac
+            if [ ! -f "dist-release/$name" ]; then
+              echo "Removing stale release asset: $name"
+              gh release delete-asset plugins-latest "$name" --yes
+            fi
+          done < "$assets_file"
+          rm -f "$assets_file"
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

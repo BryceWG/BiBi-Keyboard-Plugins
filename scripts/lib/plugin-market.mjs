@@ -170,9 +170,32 @@ function validateRelativeIconPath(value, path) {
   }
 }
 
-function validateIconReference(value, path) {
+function validateFlatRelativeIconPath(value, path) {
+  if (typeof value !== "string" || !value.startsWith("icon-") || !value.endsWith(".webp")) {
+    fail(path, "must be a flat icon-<safeSegment>.webp filename without directories");
+  }
+  const stem = value.slice("icon-".length, -".webp".length);
+  if (stem.length === 0 || !SAFE_ASSET_SEGMENT_REGEX.test(stem)) {
+    fail(path, "must be a flat icon-<safeSegment>.webp filename without directories");
+  }
+}
+
+function validateIconReference(value, path, flat = false) {
   if (typeof value !== "string") {
-    fail(path, "must be a relative path under icons/ or an HTTPS URL");
+    fail(
+      path,
+      flat
+        ? "must be a flat icon-<safeSegment>.webp filename or an HTTPS URL"
+        : "must be a relative path under icons/ or an HTTPS URL",
+    );
+  }
+  if (flat) {
+    if (value.includes("://")) {
+      validateHttpsUrl(value, path);
+    } else {
+      validateFlatRelativeIconPath(value, path);
+    }
+    return;
   }
   if (value.startsWith("icons/")) {
     validateRelativeIconPath(value, path);
@@ -181,9 +204,9 @@ function validateIconReference(value, path) {
   }
 }
 
-function validateMarketIcon(value, path) {
+function validateMarketIcon(value, path, flat = false) {
   if (typeof value === "string") {
-    validateIconReference(value, path);
+    validateIconReference(value, path, flat);
     return;
   }
   if (!isPlainObject(value)) {
@@ -194,27 +217,46 @@ function validateMarketIcon(value, path) {
       fail(`${path}.${key}`, "is not a supported icon field");
     }
   }
-  validateIconReference(required(value, "light", `${path}.light`), `${path}.light`);
-  if ("dark" in value) validateIconReference(value.dark, `${path}.dark`);
+  validateIconReference(required(value, "light", `${path}.light`), `${path}.light`, flat);
+  if ("dark" in value) validateIconReference(value.dark, `${path}.dark`, flat);
 }
 
-function validateScriptUrl(value, pluginId, path) {
+function validateScriptUrl(value, pluginId, version, path, flat = false) {
   if (typeof value !== "string") fail(path, "must be a string");
+  const expectedRelative = flat
+    ? `${pluginId}-${version}.bibi-asr.js`
+    : `plugins/${pluginId}.bibi-asr.js`;
+  const expectedSuffix = flat
+    ? `/${pluginId}-${version}.bibi-asr.js`
+    : `/plugins/${pluginId}.bibi-asr.js`;
   if (value.includes("://")) {
     const parsed = validateHttpsUrl(value, path);
-    const expectedSuffix = `/plugins/${pluginId}.bibi-asr.js`;
     if (!parsed.pathname.endsWith(expectedSuffix)) {
-      fail(path, `must point to plugins/${pluginId}.bibi-asr.js`);
+      fail(
+        path,
+        flat
+          ? `must point to ${expectedRelative}`
+          : `must point to plugins/${pluginId}.bibi-asr.js`,
+      );
     }
     return;
   }
-  const expected = `plugins/${pluginId}.bibi-asr.js`;
-  if (value !== expected) {
-    fail(path, `must be '${expected}' or an HTTPS URL ending with it`);
+  if (value !== expectedRelative) {
+    fail(
+      path,
+      flat
+        ? `must be '${expectedRelative}' or an HTTPS URL ending with '/${expectedRelative}'`
+        : `must be '${expectedRelative}' or an HTTPS URL ending with it`,
+    );
   }
 }
 
-export function validateMarketIndex(index, label = "market-index.json") {
+export function validateMarketIndex(index, label = "market-index.json", options = {}) {
+  if (label !== null && typeof label === "object") {
+    options = label;
+    label = "market-index.json";
+  }
+  const flat = Boolean(options?.flat);
   const root = label;
   if (!isPlainObject(index)) fail(root, "must be a plain JSON object");
   if (
@@ -301,12 +343,14 @@ export function validateMarketIndex(index, label = "market-index.json") {
       }
     });
 
-    if ("icon" in entry) validateMarketIcon(entry.icon, `${entryPath}.icon`);
+    if ("icon" in entry) validateMarketIcon(entry.icon, `${entryPath}.icon`, flat);
 
     validateScriptUrl(
       required(entry, "scriptUrl", `${entryPath}.scriptUrl`),
       id,
+      version,
       `${entryPath}.scriptUrl`,
+      flat,
     );
 
     const sha256 = expectString(
@@ -357,10 +401,17 @@ export function validateMarketIndex(index, label = "market-index.json") {
   return { marketId, pluginIds: plugins.map((entry) => entry.id) };
 }
 
-export function validateMarketFiles(index, rootDir, label = "dist-market") {
-  const { pluginIds } = validateMarketIndex(index, `${label}/market-index.json`);
+export function validateMarketFiles(index, rootDir, label = "dist-market", options = {}) {
+  if (label !== null && typeof label === "object") {
+    options = label;
+    label = "dist-market";
+  }
+  const flat = Boolean(options?.flat);
+  const { pluginIds } = validateMarketIndex(index, `${label}/market-index.json`, { flat });
   for (const plugin of index.plugins) {
-    const scriptRel = `plugins/${plugin.id}.bibi-asr.js`;
+    const scriptRel = flat
+      ? `${plugin.id}-${plugin.version}.bibi-asr.js`
+      : `plugins/${plugin.id}.bibi-asr.js`;
     const scriptPath = path.join(rootDir, ...scriptRel.split("/"));
     let scriptBytes;
     try {
@@ -382,7 +433,8 @@ export function validateMarketFiles(index, rootDir, label = "dist-market") {
           ? [plugin.icon]
           : [plugin.icon.light, plugin.icon.dark].filter((item) => item !== undefined);
       for (const iconRef of iconRefs) {
-        if (!iconRef.startsWith("icons/")) continue;
+        const isRelative = flat ? !iconRef.includes("://") : iconRef.startsWith("icons/");
+        if (!isRelative) continue;
         const iconPath = path.join(rootDir, ...iconRef.split("/"));
         try {
           if (!statSync(iconPath).isFile()) throw new Error("not a regular file");

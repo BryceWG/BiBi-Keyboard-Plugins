@@ -3,7 +3,7 @@
 import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildPlugin, writeAtomic } from "./build-plugins.mjs";
+import { buildPlugin, sha256, writeAtomic } from "./build-plugins.mjs";
 import { loadBuiltinIcons } from "./lib/builtin-icons.mjs";
 import { renderMarketHomepage } from "./lib/market-homepage.mjs";
 import { validateMarketFiles, validateMarketIndex, validateUpdatedAt } from "./lib/plugin-market.mjs";
@@ -14,6 +14,8 @@ const STANDALONE_DIR = path.join(ROOT, "standalone");
 const DIST_MARKET_DIR = path.join(ROOT, "dist-market");
 const MARKET_INDEX_PATH = path.join(DIST_MARKET_DIR, "market-index.json");
 const HOMEPAGE_PATH = path.join(DIST_MARKET_DIR, "index.html");
+const DIST_RELEASE_DIR = path.join(ROOT, "dist-release");
+const RELEASE_MARKET_INDEX_PATH = path.join(DIST_RELEASE_DIR, "market-index.json");
 const DEFAULT_PUBLIC_BASE_URL = "https://brycewg.github.io/BiBi-Keyboard-Plugins";
 const MARKET_METADATA = Object.freeze({
   id: "bibi-official",
@@ -38,6 +40,7 @@ function usage() {
   return [
     "Usage: node scripts/build-market.mjs [options]",
     "       npm run build:market",
+    "       npm run build:release",
     "",
     "Builds dist-market/ from all standalone/ and plugins/ sources:",
     "  dist-market/index.html",
@@ -45,7 +48,13 @@ function usage() {
     "  dist-market/plugins/<id>.bibi-asr.js",
     "  dist-market/icons/<file>.webp",
     "",
+    "With --release, builds flat dist-release/ assets for the plugins-latest Release:",
+    "  dist-release/market-index.json",
+    "  dist-release/<id>-<version>.bibi-asr.js",
+    "  dist-release/icon-<stem>-<shortHash>.webp",
+    "",
     "Options:",
+    "  --release               Build flat dist-release/ assets without index.html or .nojekyll",
     "  --standalone-only       Include only standalone/ plugins",
     "  --updated-at <ISO>      Write updatedAt (ISO-8601 UTC, e.g. 2026-12-23T00:00:00Z)",
     "                          By default updatedAt is omitted for deterministic output",
@@ -57,6 +66,7 @@ function usage() {
 function parseArgs(argv) {
   const options = {
     standaloneOnly: false,
+    release: false,
     updatedAt: null,
     baseUrl: null,
   };
@@ -65,6 +75,10 @@ function parseArgs(argv) {
     if (arg === "--help" || arg === "-h") {
       console.log(usage());
       process.exit(0);
+    }
+    if (arg === "--release") {
+      options.release = true;
+      continue;
     }
     if (arg === "--standalone-only") {
       options.standaloneOnly = true;
@@ -160,7 +174,34 @@ function resolveMarketIcon(manifest, bundledIcon) {
   return undefined;
 }
 
-function buildMarketEntry(artifact, manifest, bundledIcon, baseUrl) {
+function buildFlatIconNames(iconFiles) {
+  const names = new Map();
+  for (const [name, bytes] of iconFiles) {
+    const stem = name.endsWith(".webp") ? name.slice(0, -".webp".length) : name;
+    const shortHash = sha256(bytes).slice(0, 8);
+    names.set(name, `icon-${stem}-${shortHash}.webp`);
+  }
+  return names;
+}
+
+function mapIconForRelease(icon, flatIconNames, baseUrl) {
+  const mapReference = (reference) => {
+    if (!reference.startsWith("icons/")) return reference;
+    const originalName = reference.slice("icons/".length);
+    const flatName = flatIconNames.get(originalName);
+    if (!flatName) {
+      throw new Error(`Missing flat release icon mapping for '${reference}'`);
+    }
+    return baseUrl ? `${baseUrl}/${flatName}` : flatName;
+  };
+  if (typeof icon === "string") return mapReference(icon);
+  const mapped = { light: mapReference(icon.light) };
+  if (icon.dark !== undefined) mapped.dark = mapReference(icon.dark);
+  return mapped;
+}
+
+function buildMarketEntry(artifact, manifest, bundledIcon, baseUrl, options = {}) {
+  const flat = options.flat === true;
   const runtime = manifest.runtime ?? "js";
   const author =
     typeof manifest.author === "string" && manifest.author.trim().length > 0
@@ -179,11 +220,15 @@ function buildMarketEntry(artifact, manifest, bundledIcon, baseUrl) {
   if (manifest.releaseNotes !== undefined) {
     entry.releaseNotes = manifest.releaseNotes;
   }
-  const icon = resolveMarketIcon(manifest, bundledIcon);
-  if (icon !== undefined) entry.icon = icon;
-  entry.scriptUrl = baseUrl
-    ? `${baseUrl}/plugins/${manifest.id}.bibi-asr.js`
+  let icon = resolveMarketIcon(manifest, bundledIcon);
+  if (icon !== undefined) {
+    if (flat) icon = mapIconForRelease(icon, options.flatIconNames ?? new Map(), baseUrl);
+    entry.icon = icon;
+  }
+  const scriptFile = flat
+    ? `${manifest.id}-${manifest.version}.bibi-asr.js`
     : `plugins/${manifest.id}.bibi-asr.js`;
+  entry.scriptUrl = baseUrl ? `${baseUrl}/${scriptFile}` : scriptFile;
   entry.sha256 = artifact.entry.sha256;
   entry.minApiVersion = manifest.minApiVersion ?? 1;
   if (runtime === "local_sherpa" && manifest.localSherpa) {
@@ -228,12 +273,14 @@ async function main() {
     built.map((item) => item.manifest.id),
     ROOT,
   );
+  const flatIconNames = options.release ? buildFlatIconNames(iconSelection.iconFiles) : null;
   const plugins = built.map(({ artifact, manifest }) =>
     buildMarketEntry(
       artifact,
       manifest,
       iconSelection.bundledByPlugin.get(manifest.id),
       options.baseUrl,
+      options.release ? { flat: true, flatIconNames } : {},
     ),
   );
   const marketIndex = {
@@ -247,7 +294,52 @@ async function main() {
   };
   if (options.updatedAt !== null) marketIndex.updatedAt = options.updatedAt;
   marketIndex.plugins = plugins;
-  validateMarketIndex(marketIndex, "dist-market/market-index.json");
+  validateMarketIndex(
+    marketIndex,
+    options.release ? "dist-release/market-index.json" : "dist-market/market-index.json",
+    { flat: options.release },
+  );
+  const marketBytes = Buffer.from(`${JSON.stringify(marketIndex, null, 2)}\n`, "utf8");
+
+  if (options.release) {
+    await rm(DIST_RELEASE_DIR, { recursive: true, force: true });
+    await mkdir(DIST_RELEASE_DIR, { recursive: true });
+    for (const { artifact, manifest } of built) {
+      const scriptName = `${manifest.id}-${manifest.version}.bibi-asr.js`;
+      await writeAtomic(path.join(DIST_RELEASE_DIR, scriptName), artifact.scriptBytes);
+    }
+    for (const [originalName, bytes] of iconSelection.iconFiles) {
+      const flatName = flatIconNames.get(originalName);
+      await writeAtomic(path.join(DIST_RELEASE_DIR, flatName), bytes);
+    }
+    await writeAtomic(RELEASE_MARKET_INDEX_PATH, marketBytes);
+    const writtenIndex = JSON.parse(await readFile(RELEASE_MARKET_INDEX_PATH, "utf8"));
+    const verified = validateMarketFiles(writtenIndex, DIST_RELEASE_DIR, "dist-release", {
+      flat: true,
+    });
+    for (const [originalName, expectedBytes] of iconSelection.iconFiles) {
+      const flatName = flatIconNames.get(originalName);
+      const diskBytes = await readFile(path.join(DIST_RELEASE_DIR, flatName));
+      if (!diskBytes.equals(expectedBytes)) {
+        throw new Error(`dist-release/${flatName}: icon bytes mismatch after write`);
+      }
+    }
+    for (const plugin of writtenIndex.plugins) {
+      console.log(
+        `release ${plugin.id} ${plugin.version} -> ` +
+          `dist-release/${plugin.id}-${plugin.version}.bibi-asr.js (sha256 ${plugin.sha256})`,
+      );
+    }
+    console.log(
+      `dist-release/market-index.json now lists ${verified.pluginCount} plugin(s), ` +
+        `${iconSelection.iconFiles.size} icon file(s)` +
+        (options.updatedAt === null
+          ? " (updatedAt omitted for determinism)"
+          : ` (updatedAt ${options.updatedAt})`),
+    );
+    return;
+  }
+
   const standaloneIds = new Set(
     built
       .filter(({ source }) => source.kind === "standalone")
@@ -272,7 +364,6 @@ async function main() {
     await writeAtomic(path.join(DIST_MARKET_DIR, "icons", name), bytes);
   }
   await writeAtomic(path.join(DIST_MARKET_DIR, ".nojekyll"), Buffer.alloc(0));
-  const marketBytes = Buffer.from(`${JSON.stringify(marketIndex, null, 2)}\n`, "utf8");
   await writeAtomic(MARKET_INDEX_PATH, marketBytes);
   await writeAtomic(HOMEPAGE_PATH, homepageBytes);
 
