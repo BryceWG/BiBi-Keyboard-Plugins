@@ -7,7 +7,8 @@ AI authoring skill for **BiBi Keyboard (说点啥)**.
 - **User Guide (Installing & Managing Plugins)**: <https://bibi.brycewg.com/docs/features/plugins> ([English](https://bibi.brycewg.com/docs/en/features/plugins))
 - **Plugin Development Guide (Authoring & Market Spec)**: <https://bibi.brycewg.com/docs/advanced/plugin-development> ([English](https://bibi.brycewg.com/docs/en/advanced/plugin-development))
 - **AI Authoring Skill**: [`skills/bibi-asr-plugin-dev/SKILL.md`](skills/bibi-asr-plugin-dev/SKILL.md)
-- **Live Market Index JSON**: `https://brycewg.github.io/BiBi-Keyboard-Plugins/market-index.json`
+- **Live Market Index JSON (App / Release)**: `https://github.com/BryceWG/BiBi-Keyboard-Plugins/releases/download/plugins-latest/market-index.json`
+- **Live Market Index JSON (Web / GitHub Pages)**: `https://brycewg.github.io/BiBi-Keyboard-Plugins/market-index.json`
 
 ## Scope
 
