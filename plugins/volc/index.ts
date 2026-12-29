@@ -1,8 +1,9 @@
 /**
  * Volcano Engine / Doubao ASR plugin.
  *
- * Preserves the former native protocols:
- * - Streaming WebSocket (`bigmodel_async`) with gzip-compressed binary frames and 2-pass/VAD options
+ * Protocols supported:
+ * - Realtime 2.5 / 2.0 JSON WebSocket (`speech-to-text/realtime`) with X-Api-Key auth and Smart polish
+ * - Legacy streaming WebSocket (`bigmodel_async`) with gzip-compressed binary frames and 2-pass/VAD options
  * - Standard file recognition (submit/query polling)
  * - Turbo flash file recognition (`recognize/flash`)
  * - Classic App Key / Access Key and newer X-Api-Key authentication modes
@@ -25,6 +26,7 @@ import type {
 } from "../../sdk/plugin";
 
 const WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
+const REALTIME_WS_URL = "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime";
 const FLASH_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
 const STANDARD_SUBMIT_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit";
 const STANDARD_QUERY_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/query";
@@ -40,24 +42,56 @@ const SERVER_FINAL_MASK = 0x3;
 const FULL_CLIENT_HEADER = [0x11, 0x10, 0x11, 0x00];
 const LAST_AUDIO_HEADER = [0x11, 0x22, 0x01, 0x00];
 
-const DEFAULT_MODEL_ID = "doubao_streaming_v2";
-const STREAMING_MODEL_IDS = ["doubao_streaming_v2", "doubao_streaming_v1"];
+const DEFAULT_LEGACY_MODEL_ID = "doubao_streaming_v2";
+const DEFAULT_NEW_AUTH_MODEL_ID = "doubao_streaming_v25";
+const STREAMING_MODEL_IDS = [
+  "doubao_streaming_v25",
+  "doubao_streaming_v2",
+  "doubao_streaming_v1",
+];
+const LEGACY_ONLY_STREAMING_MODEL_IDS = [
+  "doubao_streaming_v2",
+  "doubao_streaming_v1",
+];
+const REALTIME_MODEL_IDS = ["doubao_streaming_v25", "doubao_streaming_v2"];
 const AUTO_LANGUAGE = "auto";
+const VALID_DELAYS = ["high", "medium", "low"];
+const VALID_SCENARIOS = [
+  "ime",
+  "social_voice_input",
+  "office_voice_input",
+  "general",
+  "meeting",
+  "voice_assistant",
+];
 
 interface VolcModelSpec {
   id: string;
-  protocol: "stream" | "standard_file" | "turbo_file";
+  protocol: "realtime_only" | "stream" | "standard_file" | "turbo_file";
   streaming: boolean;
-  resourceId: string;
+  resourceId: string | null;
+  realtimeModel: string | null;
+  supportsSmartMode: boolean;
   fileFallbackId: string | null;
 }
 
 const MODELS: Record<string, VolcModelSpec> = {
+  doubao_streaming_v25: {
+    id: "doubao_streaming_v25",
+    protocol: "realtime_only",
+    streaming: true,
+    resourceId: null,
+    realtimeModel: "seed-asr-realtime-2.5-261225",
+    supportsSmartMode: true,
+    fileFallbackId: "doubao_file_v2",
+  },
   doubao_streaming_v2: {
     id: "doubao_streaming_v2",
     protocol: "stream",
     streaming: true,
     resourceId: "volc.seedasr.sauc.duration",
+    realtimeModel: "seed-asr-realtime-2.0",
+    supportsSmartMode: false,
     fileFallbackId: "doubao_file_v2",
   },
   doubao_streaming_v1: {
@@ -65,6 +99,8 @@ const MODELS: Record<string, VolcModelSpec> = {
     protocol: "stream",
     streaming: true,
     resourceId: "volc.bigasr.sauc.duration",
+    realtimeModel: null,
+    supportsSmartMode: false,
     fileFallbackId: "doubao_file_turbo_v1",
   },
   doubao_file_v2: {
@@ -72,6 +108,8 @@ const MODELS: Record<string, VolcModelSpec> = {
     protocol: "standard_file",
     streaming: false,
     resourceId: "volc.seedasr.auc",
+    realtimeModel: null,
+    supportsSmartMode: false,
     fileFallbackId: null,
   },
   doubao_file_v1: {
@@ -79,6 +117,8 @@ const MODELS: Record<string, VolcModelSpec> = {
     protocol: "standard_file",
     streaming: false,
     resourceId: "volc.bigasr.auc",
+    realtimeModel: null,
+    supportsSmartMode: false,
     fileFallbackId: null,
   },
   doubao_file_turbo_v1: {
@@ -86,6 +126,8 @@ const MODELS: Record<string, VolcModelSpec> = {
     protocol: "turbo_file",
     streaming: false,
     resourceId: "volc.bigasr.auc_turbo",
+    realtimeModel: null,
+    supportsSmartMode: false,
     fileFallbackId: null,
   },
 };
@@ -95,6 +137,12 @@ interface VolcCredentials {
   apiKey: string;
   appKey: string;
   accessKey: string;
+}
+
+interface RealtimeErrorInfo {
+  code: string | number;
+  message: string;
+  param: string;
 }
 
 function localized(en: string, zhCN: string, zhTW: string, ja: string, ar: string): LocalizedText {
@@ -147,11 +195,6 @@ function readHostErrorCode(error: unknown): string {
   return "";
 }
 
-function resolveModel(ctx: AsrSessionContext): VolcModelSpec {
-  const raw = readString(configOf(ctx).model).trim();
-  return MODELS[raw] ?? MODELS[DEFAULT_MODEL_ID];
-}
-
 function readCredentials(ctx: AsrSessionContext): VolcCredentials {
   const config = configOf(ctx);
   return {
@@ -160,6 +203,27 @@ function readCredentials(ctx: AsrSessionContext): VolcCredentials {
     appKey: readString(config.appKey).trim(),
     accessKey: readString(config.accessKey).trim(),
   };
+}
+
+function resolveModel(ctx: AsrSessionContext): VolcModelSpec {
+  const raw = readString(configOf(ctx).model).trim();
+  if (raw.length > 0 && MODELS[raw]) return MODELS[raw];
+  const creds = readCredentials(ctx);
+  return creds.useNewAuth
+    ? MODELS[DEFAULT_NEW_AUTH_MODEL_ID]
+    : MODELS[DEFAULT_LEGACY_MODEL_ID];
+}
+
+function resolveBatchModel(model: VolcModelSpec): VolcModelSpec {
+  if (!model.streaming) return model;
+  if (model.fileFallbackId && MODELS[model.fileFallbackId]) {
+    return MODELS[model.fileFallbackId];
+  }
+  return MODELS.doubao_file_v2;
+}
+
+function resolveUserUid(creds: VolcCredentials): string {
+  return creds.appKey.length > 0 ? creds.appKey : "bibi-keyboard";
 }
 
 function credentialSecrets(creds: VolcCredentials): string[] {
@@ -235,6 +299,44 @@ function normalizeLanguage(raw: unknown): string {
   const value = readString(raw).trim();
   if (value.length === 0 || value.toLowerCase() === AUTO_LANGUAGE) return "";
   return value;
+}
+
+function normalizeDelay(raw: unknown): string {
+  const value = readString(raw).trim().toLowerCase();
+  return VALID_DELAYS.includes(value) ? value : "high";
+}
+
+function normalizeScenario(raw: unknown): string {
+  const value = readString(raw).trim();
+  return VALID_SCENARIOS.includes(value) ? value : "ime";
+}
+
+function resolveRealtimeDelay(rawDelay: unknown, useSmartMode: boolean, vadEnabled: boolean): string {
+  let delay = normalizeDelay(rawDelay);
+  if (useSmartMode) {
+    if (vadEnabled) {
+      delay = "high";
+    } else if (delay === "low") {
+      delay = "medium";
+    }
+  }
+  return delay;
+}
+
+function collectHotwords(ctx: AsrSessionContext): string[] {
+  const seen = new Set<string>();
+  const words: string[] = [];
+  const rawHotwords: unknown[] = Array.isArray(ctx.hotwords) ? ctx.hotwords : [];
+  for (const item of rawHotwords) {
+    const word = isRecord(item) ? readString(item.word) : "";
+    const term = word.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    words.push(term);
+  }
+  return words;
 }
 
 function sanitizeSensitive(raw: string, secrets: string[]): string {
@@ -472,16 +574,7 @@ function buildRequestOptions(
     enable_ddc: ddcEnabled,
   };
   if (!includeHotwords) return request;
-  const seen = new Set<string>();
-  const words: string[] = [];
-  for (const { word } of ctx.hotwords) {
-    const term = word.trim();
-    if (!term) continue;
-    const key = term.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    words.push(term);
-  }
+  const words = collectHotwords(ctx);
   const contextText = (ctx.contextPrompt ?? "").trim();
   if (words.length > 0 || contextText.length > 0) {
     const payload: Record<string, unknown> = {};
@@ -534,15 +627,16 @@ async function recognizeTurboFile(
   model: VolcModelSpec,
   creds: VolcCredentials,
 ): Promise<BatchRecognizeResult> {
+  const resourceId = model.resourceId ?? MODELS.doubao_file_turbo_v1.resourceId!;
   const base64Audio = host.crypto.base64Encode(audio);
   const ddcEnabled = readBool(configOf(ctx).ddcEnabled, true);
   const body = {
-    user: { uid: creds.appKey },
+    user: { uid: resolveUserUid(creds) },
     audio: buildFlashAudioPayload(base64Audio, audio),
     request: buildRequestOptions(ddcEnabled, ctx, true),
   };
   const requestId = host.crypto.uuid();
-  const headers = buildFileHeaders(creds, model.resourceId, requestId);
+  const headers = buildFileHeaders(creds, resourceId, requestId);
   let response: HttpResponse;
   try {
     response = await host.http.request({
@@ -565,6 +659,7 @@ async function recognizeStandardFile(
   model: VolcModelSpec,
   creds: VolcCredentials,
 ): Promise<BatchRecognizeResult> {
+  const resourceId = model.resourceId ?? MODELS.doubao_file_v2.resourceId!;
   const base64Audio = host.crypto.base64Encode(audio);
   const config = configOf(ctx);
   const ddcEnabled = readBool(config.ddcEnabled, true);
@@ -572,11 +667,11 @@ async function recognizeStandardFile(
   const requestId = host.crypto.uuid();
   const secrets = credentialSecrets(creds);
   const submitBody = {
-    user: { uid: creds.appKey },
+    user: { uid: resolveUserUid(creds) },
     audio: buildStandardAudioPayload(base64Audio, audio, language),
     request: buildRequestOptions(ddcEnabled, ctx, false),
   };
-  const submitHeaders = buildFileHeaders(creds, model.resourceId, requestId);
+  const submitHeaders = buildFileHeaders(creds, resourceId, requestId);
   let submitResponse: HttpResponse;
   try {
     submitResponse = await host.http.request({
@@ -596,7 +691,7 @@ async function recognizeStandardFile(
   }
 
   while (true) {
-    const queryHeaders = buildFileHeaders(creds, model.resourceId, requestId);
+    const queryHeaders = buildFileHeaders(creds, resourceId, requestId);
     let queryResponse: HttpResponse;
     try {
       queryResponse = await host.http.request({
@@ -652,7 +747,7 @@ function buildFullClientRequestJson(
     request.force_to_speech_time = 1000;
   }
   return JSON.stringify({
-    user: { uid: creds.appKey },
+    user: { uid: resolveUserUid(creds) },
     audio,
     request,
   });
@@ -700,9 +795,453 @@ function tryGunzip(bytes: Uint8Array): Uint8Array {
   }
 }
 
-function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): StreamSession {
-  const model = resolveModel(ctx);
-  const creds = readCredentials(ctx);
+function buildRealtimeSessionCreateEvent(
+  model: VolcModelSpec,
+  config: Record<string, unknown>,
+  ctx: AsrSessionContext,
+): Record<string, unknown> {
+  const ddcEnabled = readBool(config.ddcEnabled, true);
+  const vadEnabled = readBool(config.vadEnabled, false);
+  const smartRequested = readBool(config.smartMode, false);
+  const useSmartMode = model.supportsSmartMode && smartRequested;
+  const delay = resolveRealtimeDelay(config.delay, useSmartMode, vadEnabled);
+  const recognitionScenario = normalizeScenario(config.recognitionScenario);
+  const noiseSuppression = readBool(config.noiseSuppression, false) ? 1 : 0;
+  const enableAccelerateText = readBool(config.enableAccelerateText, false);
+  const extRequest: Record<string, unknown> = {
+    recognition_scenario: recognitionScenario,
+    noise_suppression: noiseSuppression,
+    enable_itn: true,
+    enable_punc: true,
+    enable_ddc: ddcEnabled,
+    enable_accelerate_text: enableAccelerateText,
+  };
+  if (model.supportsSmartMode) {
+    extRequest.mode = useSmartMode ? "smart" : "transcribe";
+  }
+  const contextText = (ctx.contextPrompt ?? "").trim();
+  if (contextText.length > 0) {
+    extRequest.context = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: contextText,
+          },
+        ],
+      },
+    ];
+  }
+  const transcription: Record<string, unknown> = {
+    model: model.realtimeModel,
+    delay,
+    extension: {
+      request: extRequest,
+    },
+  };
+  const words = collectHotwords(ctx);
+  if (words.length > 0) {
+    transcription.keywords = words;
+    extRequest.hotword_recall_level = 2;
+  }
+  const input = {
+    format: {
+      type: "pcm",
+      rate: SAMPLE_RATE,
+    },
+    transcription,
+    turn_detection: vadEnabled
+      ? {
+          type: "server_vad",
+          silence_duration_ms: 800,
+          initial_forced_speech_duration_ms: 1000,
+        }
+      : null,
+  };
+  return {
+    type: "session.create",
+    event_id: host.crypto.uuid(),
+    session: {
+      type: "transcription",
+      audio: {
+        input,
+      },
+    },
+  };
+}
+
+function extractRealtimeError(payload: Record<string, unknown>): RealtimeErrorInfo {
+  const errObj = isRecord(payload.error) ? payload.error : payload;
+  const rawCode = errObj.code;
+  const code: string | number =
+    typeof rawCode === "string" || typeof rawCode === "number" ? rawCode : "REALTIME_ERROR";
+  const param = readDirectText(errObj.param);
+  const baseMessage =
+    readDirectText(errObj.message) ||
+    readDirectText(payload.message) ||
+    "Realtime ASR session error";
+  const message =
+    param.length > 0 && !baseMessage.includes(param)
+      ? `${baseMessage} (param=${param})`
+      : baseMessage;
+  return { code, message, param };
+}
+
+function createRealtimeSession(
+  ctx: AsrSessionContext,
+  emitter: StreamEmitter,
+  model: VolcModelSpec,
+  creds: VolcCredentials,
+): StreamSession {
+  const config = configOf(ctx);
+  const useSmartMode = model.supportsSmartMode && readBool(config.smartMode, false);
+  const secrets = credentialSecrets(creds);
+  let ws: WsClient | null = null;
+  let connecting = false;
+  let sessionReady = false;
+  let finishing = false;
+  let terminal = false;
+  let canceled = false;
+  let closeEventSent = false;
+  let lastRealtimeError: RealtimeErrorInfo | null = null;
+  let finishResolver: (() => void) | null = null;
+  let finishPromise: Promise<void> | null = null;
+  const completedOrder: string[] = [];
+  const completedByItemId = new Map<string, string>();
+  const editByWindowIndex = new Map<number, string>();
+
+  function settleFinish(): void {
+    const resolve = finishResolver;
+    finishResolver = null;
+    if (resolve) resolve();
+  }
+
+  function emitPartial(text: string): void {
+    if (terminal || canceled) return;
+    try {
+      emitter.emitPartial(text);
+    } catch (_) {
+      // Partial delivery is best effort; the terminal result still settles the session.
+    }
+  }
+
+  function emitFinalOnce(text: string): void {
+    if (terminal || canceled) return;
+    terminal = true;
+    try {
+      emitter.emitFinal(text);
+    } finally {
+      settleFinish();
+    }
+  }
+
+  function emitErrorOnce(message: string, code: string | number): void {
+    if (terminal || canceled) return;
+    terminal = true;
+    try {
+      emitter.emitError(message, code);
+    } finally {
+      settleFinish();
+    }
+  }
+
+  function closeClient(code: number, reason: string): void {
+    const current = ws;
+    ws = null;
+    sessionReady = false;
+    if (!current) return;
+    try {
+      current.close(code, reason.slice(0, 120));
+    } catch (_) {
+      // The host may have already closed the socket; terminal state is settled separately.
+    }
+  }
+
+  function noteResponse(client: WsClient | null, summary: string): void {
+    if (!client) return;
+    try {
+      client.noteResponse(summary);
+    } catch (_) {
+      // API Log summary is best effort.
+    }
+  }
+
+  function joinCompletedTranscripts(): string {
+    const parts: string[] = [];
+    for (const id of completedOrder) {
+      const segment = completedByItemId.get(id);
+      if (segment && segment.length > 0) parts.push(segment);
+    }
+    return parts.join("");
+  }
+
+  function joinEditedTexts(): string {
+    const indices = Array.from(editByWindowIndex.keys()).sort((a, b) => a - b);
+    const parts: string[] = [];
+    for (const idx of indices) {
+      const segment = editByWindowIndex.get(idx);
+      if (segment && segment.length > 0) parts.push(segment);
+    }
+    return parts.join("");
+  }
+
+  function buildFinalText(): string {
+    if (useSmartMode) {
+      const edited = joinEditedTexts();
+      if (edited.length > 0) return edited;
+    }
+    return joinCompletedTranscripts();
+  }
+
+  function finishSuccess(): void {
+    if (terminal || canceled) return;
+    const text = buildFinalText();
+    noteResponse(ws, "realtime.session.closed");
+    emitFinalOnce(text);
+    closeClient(1000, "final");
+  }
+
+  function finishFailure(message: string, code: string | number, closeReason: string): void {
+    if (terminal || canceled) return;
+    const safeMessage = sanitizeSensitive(message, secrets);
+    noteResponse(ws, "realtime.session.failed");
+    emitErrorOnce(safeMessage, code);
+    closeClient(1000, closeReason);
+  }
+
+  function sendSessionCloseOnce(): void {
+    if (closeEventSent || terminal || canceled) return;
+    const client = ws;
+    if (!client) return;
+    closeEventSent = true;
+    try {
+      client.sendText(
+        JSON.stringify({
+          type: "session.close",
+          event_id: host.crypto.uuid(),
+        }),
+      );
+    } catch (_) {
+      finishFailure("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED", "finish_error");
+    }
+  }
+
+  function handleServerText(rawText: string): void {
+    if (terminal || canceled) return;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawText);
+    } catch (_) {
+      return;
+    }
+    if (!isRecord(payload)) return;
+    const eventType = readString(payload.type);
+    if (eventType === "session.created") {
+      sessionReady = true;
+      lastRealtimeError = null;
+      noteResponse(ws, "realtime.session.created");
+      const client = ws;
+      if (client) {
+        try {
+          client.setAudioReady(true);
+        } catch (_) {
+          finishFailure("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED", "ready_error");
+          return;
+        }
+      }
+      if (finishing) {
+        sendSessionCloseOnce();
+      }
+      return;
+    }
+    if (eventType === "conversation.item.input_audio_transcription.partial") {
+      if (finishing) return;
+      const partial = readDirectText(payload.partial_transcript);
+      if (partial.length === 0) return;
+      const prefix = useSmartMode
+        ? joinEditedTexts() || joinCompletedTranscripts()
+        : joinCompletedTranscripts();
+      emitPartial(prefix + partial);
+      return;
+    }
+    if (eventType === "conversation.item.input_audio_transcription.completed") {
+      const itemId = readDirectText(payload.item_id) || `item_${completedOrder.length}`;
+      const transcript = readDirectText(payload.transcript);
+      if (!completedByItemId.has(itemId)) {
+        completedOrder.push(itemId);
+      }
+      completedByItemId.set(itemId, transcript);
+      if (!finishing && !useSmartMode) {
+        const joined = joinCompletedTranscripts();
+        if (joined.length > 0) emitPartial(joined);
+      }
+      return;
+    }
+    if (eventType === "conversation.transcript_edit.completed") {
+      const rawWindowIndex = payload.window_index;
+      const windowIndex =
+        typeof rawWindowIndex === "number" && Number.isFinite(rawWindowIndex)
+          ? rawWindowIndex
+          : editByWindowIndex.size;
+      const editedText = readDirectText(payload.text);
+      editByWindowIndex.set(windowIndex, editedText);
+      if (!finishing && useSmartMode) {
+        const joined = joinEditedTexts();
+        if (joined.length > 0) emitPartial(joined);
+      }
+      return;
+    }
+    if (eventType === "session.closed") {
+      finishSuccess();
+      return;
+    }
+    if (eventType === "error") {
+      const err = extractRealtimeError(payload);
+      lastRealtimeError = err;
+      noteResponse(ws, `realtime.error:${String(err.code)}`);
+      return;
+    }
+    if (eventType === "session.failed") {
+      const err = extractRealtimeError(payload);
+      const summary =
+        err.param.length > 0
+          ? `realtime.session.failed:${String(err.code)}:${err.param}`
+          : `realtime.session.failed:${String(err.code)}`;
+      noteResponse(ws, summary);
+      finishFailure(`ASR Error ${String(err.code)}: ${err.message}`, err.code, "session_failed");
+    }
+  }
+
+  function handleSocketError(message: string): void {
+    if (terminal || canceled) return;
+    const client = ws;
+    ws = null;
+    sessionReady = false;
+    noteResponse(client, "socket.error");
+    const detail = sanitizeSensitive(message.trim(), secrets);
+    emitErrorOnce(
+      detail.length > 0 ? detail : "WebSocket connection failed",
+      "WEBSOCKET_CONNECT_FAILED",
+    );
+  }
+
+  function handleSocketClose(_code: number, reason: string): void {
+    const client = ws;
+    ws = null;
+    sessionReady = false;
+    if (terminal || canceled) return;
+    const fallbackText = buildFinalText();
+    if (finishing && fallbackText.length > 0) {
+      noteResponse(client, "socket.closed_after_finishing");
+      emitFinalOnce(fallbackText);
+      return;
+    }
+    if (lastRealtimeError !== null) {
+      noteResponse(client, `socket.closed_after_error:${String(lastRealtimeError.code)}`);
+      const safeMessage = sanitizeSensitive(
+        `ASR Error ${String(lastRealtimeError.code)}: ${lastRealtimeError.message}`,
+        secrets,
+      );
+      emitErrorOnce(safeMessage, lastRealtimeError.code);
+      return;
+    }
+    noteResponse(client, "socket.closed_without_final");
+    const detail = sanitizeSensitive(reason.trim(), secrets);
+    emitErrorOnce(
+      detail.length > 0
+        ? `WebSocket closed before final result: ${detail}`
+        : "WebSocket closed before final result",
+      "closed_without_final",
+    );
+  }
+
+  const transport: AudioTransportMode = {
+    type: "json_base64",
+    templateJson: JSON.stringify({
+      type: "input_audio_buffer.append",
+      event_id: "{{eventId}}",
+      audio: "{{base64}}",
+    }),
+    placeholder: "{{base64}}",
+  };
+
+  return {
+    async start(): Promise<void> {
+      if (terminal || canceled) return;
+      const missing = missingCredentialMessage(creds);
+      if (missing !== null) {
+        emitErrorOnce(missing, missingCredentialCode(creds));
+        return;
+      }
+      const sessionCreateEvent = buildRealtimeSessionCreateEvent(model, config, ctx);
+      connecting = true;
+      let client: WsClient;
+      try {
+        client = await host.ws.connect({
+          url: REALTIME_WS_URL,
+          headers: { "X-Api-Key": creds.apiKey },
+          audioTransport: transport,
+          deferAudioUntilReady: true,
+          onTextMessage: (text) => handleServerText(text),
+          onClose: (code, reason) => handleSocketClose(code, reason),
+          onError: (message) => handleSocketError(message),
+        });
+      } catch (error) {
+        connecting = false;
+        if (terminal || canceled) return;
+        const mapped = mapStreamConnectError(error);
+        emitErrorOnce(mapped.message, mapped.code);
+        return;
+      }
+      connecting = false;
+      if (terminal || canceled) {
+        try {
+          client.close(1000, "canceled");
+        } catch (_) {
+          // Session was canceled while the connection opened.
+        }
+        return;
+      }
+      ws = client;
+      try {
+        client.sendText(JSON.stringify(sessionCreateEvent));
+      } catch (_) {
+        finishFailure("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED", "config_error");
+      }
+    },
+
+    finish(): Promise<void> {
+      if (terminal || canceled) return Promise.resolve();
+      if (finishPromise) return finishPromise;
+      finishing = true;
+      finishPromise = new Promise<void>((resolve) => {
+        finishResolver = resolve;
+      });
+      if (ws !== null && sessionReady) {
+        sendSessionCloseOnce();
+      } else if (!connecting && ws === null) {
+        emitErrorOnce("WebSocket connection failed", "WEBSOCKET_CONNECT_FAILED");
+      }
+      return finishPromise;
+    },
+
+    cancel(): void {
+      if (canceled) return;
+      canceled = true;
+      settleFinish();
+      closeClient(1000, "cancel");
+    },
+  };
+}
+
+function createLegacyStreamSession(
+  ctx: AsrSessionContext,
+  emitter: StreamEmitter,
+  model: VolcModelSpec,
+  creds: VolcCredentials,
+): StreamSession {
+  const resourceId = model.resourceId ?? MODELS.doubao_streaming_v2.resourceId!;
   const config = configOf(ctx);
   const ddcEnabled = readBool(config.ddcEnabled, true);
   const nonstreamEnabled = readBool(config.nonstreamEnabled, true);
@@ -881,7 +1420,9 @@ function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): St
     noteResponse(client, "socket.closed_without_final");
     const detail = sanitizeSensitive(reason.trim(), secrets);
     emitErrorOnce(
-      detail.length > 0 ? `WebSocket closed before final result: ${detail}` : "WebSocket closed before final result",
+      detail.length > 0
+        ? `WebSocket closed before final result: ${detail}`
+        : "WebSocket closed before final result",
       "closed_without_final",
     );
   }
@@ -913,7 +1454,7 @@ function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): St
       try {
         client = await host.ws.connect({
           url: WS_URL,
-          headers: buildWsHeaders(creds, model.resourceId, connectId),
+          headers: buildWsHeaders(creds, resourceId, connectId),
           audioTransport: transport,
           deferAudioUntilReady: true,
           onBinaryMessage: (bytes) => handleServerBinary(bytes),
@@ -974,7 +1515,48 @@ function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): St
   };
 }
 
+function createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): StreamSession {
+  const model = resolveModel(ctx);
+  const creds = readCredentials(ctx);
+  if (model.protocol === "realtime_only" && !creds.useNewAuth) {
+    let canceled = false;
+    return {
+      async start(): Promise<void> {
+        if (canceled) return;
+        try {
+          emitter.emitError(
+            "Seed ASR 2.5 requires new X-Api-Key authentication. Please enable 'Use new authentication method' and fill in your X-Api-Key.",
+            "AUTH_METHOD_UNSUPPORTED",
+          );
+        } catch (_) {
+          // Ignore error delivery failures on already-aborted sessions.
+        }
+      },
+      finish(): Promise<void> {
+        return Promise.resolve();
+      },
+      cancel(): void {
+        canceled = true;
+      },
+    };
+  }
+  if (creds.useNewAuth && model.realtimeModel !== null) {
+    return createRealtimeSession(ctx, emitter, model, creds);
+  }
+  return createLegacyStreamSession(ctx, emitter, model, creds);
+}
+
 const MODEL_OPTIONS: SelectOption[] = [
+  {
+    value: "doubao_streaming_v25",
+    label: localized(
+      "Doubao streaming speech recognition 2.5 (New auth only)",
+      "豆包流式语音识别 2.5（仅新版鉴权）",
+      "豆包串流語音辨識 2.5（僅新版鑑權）",
+      "Doubaoストリーミング音声認識 2.5（新認証のみ）",
+      "التعرّف الصوتي المتدفق من Doubao 2.5 (المصادقة الجديدة فقط)",
+    ),
+  },
   {
     value: "doubao_streaming_v2",
     label: localized(
@@ -1024,6 +1606,78 @@ const MODEL_OPTIONS: SelectOption[] = [
       "Doubao高速ファイル認識 1.0",
       "تعرّف ملفات Doubao السريع 1.0",
     ),
+  },
+];
+
+const DELAY_OPTIONS: SelectOption[] = [
+  {
+    value: "high",
+    label: localized(
+      "High (most accurate)",
+      "high（侧重准确率）",
+      "high（側重準確率）",
+      "high（精度重視）",
+      "high (أعلى دقة)",
+    ),
+  },
+  {
+    value: "medium",
+    label: localized(
+      "Medium (balanced)",
+      "medium（兼顾延迟与准确率）",
+      "medium（兼顧延遲與準確率）",
+      "medium（バランス）",
+      "medium (متوازن)",
+    ),
+  },
+  {
+    value: "low",
+    label: localized(
+      "Low (lowest latency)",
+      "low（侧重低延迟）",
+      "low（側重低延遲）",
+      "low（低遅延重視）",
+      "low (أقل زمن استجابة)",
+    ),
+  },
+];
+
+const SCENARIO_OPTIONS: SelectOption[] = [
+  {
+    value: "ime",
+    label: localized("Input method", "输入法", "輸入法", "入力メソッド", "أسلوب الإدخال"),
+  },
+  {
+    value: "social_voice_input",
+    label: localized(
+      "Social voice input",
+      "社交语音输入",
+      "社交語音輸入",
+      "ソーシャル音声入力",
+      "إدخال صوتي اجتماعي",
+    ),
+  },
+  {
+    value: "office_voice_input",
+    label: localized(
+      "Office voice input",
+      "办公语音输入",
+      "辦公語音輸入",
+      "オフィス音声入力",
+      "إدخال صوتي مكتبي",
+    ),
+  },
+  {
+    value: "general",
+    label: localized("General", "通用场景", "通用場景", "汎用", "عام"),
+  },
+  {
+    value: "meeting",
+    label: localized("Meeting", "会议记录", "會議記錄", "会議", "اجتماع"),
+  },
+  {
+    value: "voice_assistant",
+    label: localized("Voice assistant", "语音助手", "語音助理", "音声アシスタント", "مساعد صوتي"),
   },
 ];
 
@@ -1185,18 +1839,18 @@ const configSchema: ConfigFieldSpec[] = [
     ),
     explainer: {
       offDesc: localized(
-        "Uses the classic App Key / Access Key authentication.",
-        "使用经典的 App Key / Access Key 鉴权方式。",
-        "使用經典的 App Key / Access Key 鑑權方式。",
-        "従来の App Key / Access Key 認証を使用します。",
-        "يستخدم مصادقة App Key / Access Key التقليدية.",
+        "Uses the classic App Key / Access Key authentication and legacy streaming protocol.",
+        "使用经典的 App Key / Access Key 鉴权与旧版二进制流式协议。",
+        "使用經典的 App Key / Access Key 鑑權與舊版二進位串流協定。",
+        "従来の App Key / Access Key 認証と旧バイナリストリーミングプロトコルを使用します。",
+        "يستخدم مصادقة App Key / Access Key التقليدية وبروتوكول البث الثنائي القديم.",
       ),
       onDesc: localized(
-        "Uses the newer X-Api-Key authentication. Choose the method that matches your Volcano Engine console credentials.",
-        "使用较新的 X-Api-Key 鉴权方式。请选择与火山引擎控制台凭证一致的方式。",
-        "使用較新的 X-Api-Key 鑑權方式。請選擇與火山引擎控制台憑證一致的方式。",
-        "新しい X-Api-Key 認証を使用します。Volcano Engine コンソールの認証情報に合う方式を選んでください。",
-        "يستخدم مصادقة X-Api-Key الأحدث. اختر الطريقة التي تطابق بيانات اعتماد وحدة تحكم Volcano Engine.",
+        "Uses X-Api-Key authentication and the new JSON Realtime protocol for 2.0 / 2.5 streaming models.",
+        "使用新版 X-Api-Key 鉴权，并对 2.0 / 2.5 流式模型启用新版 JSON Realtime 协议。",
+        "使用新版 X-Api-Key 鑑權，並對 2.0 / 2.5 串流模型啟用新版 JSON Realtime 協定。",
+        "X-Api-Key 認証を使用し、2.0 / 2.5 ストリーミングモデルで新しい JSON Realtime プロトコルを有効にします。",
+        "يستخدم مصادقة X-Api-Key ويفعّل بروتوكول JSON Realtime الجديد لنماذج البث 2.0 / 2.5.",
       ),
     },
   },
@@ -1244,7 +1898,7 @@ const configSchema: ConfigFieldSpec[] = [
     type: "select",
     role: "model",
     required: true,
-    defaultValue: DEFAULT_MODEL_ID,
+    defaultValue: DEFAULT_LEGACY_MODEL_ID,
     options: MODEL_OPTIONS,
     label: localized(
       "Recognition model",
@@ -1255,16 +1909,151 @@ const configSchema: ConfigFieldSpec[] = [
     ),
   },
   {
+    key: "delay",
+    type: "select",
+    role: "runtime_option",
+    defaultValue: "high",
+    visibleWhen: [
+      { field: "useNewAuth", equals: true },
+      { field: "model", in: REALTIME_MODEL_IDS },
+    ],
+    options: DELAY_OPTIONS,
+    label: localized(
+      "Recognition delay tier",
+      "识别档位",
+      "辨識檔位",
+      "認識ディレイ設定",
+      "مستوى التأخير",
+    ),
+  },
+  {
+    key: "recognitionScenario",
+    type: "select",
+    role: "runtime_option",
+    defaultValue: "ime",
+    visibleWhen: [
+      { field: "useNewAuth", equals: true },
+      { field: "model", in: REALTIME_MODEL_IDS },
+    ],
+    options: SCENARIO_OPTIONS,
+    label: localized(
+      "Recognition scenario",
+      "识别场景",
+      "辨識場景",
+      "認識シナリオ",
+      "سيناريو التعرّف",
+    ),
+  },
+  {
+    key: "smartMode",
+    type: "switch",
+    role: "runtime_option",
+    defaultValue: false,
+    visibleWhen: [
+      { field: "useNewAuth", equals: true },
+      { field: "model", equals: "doubao_streaming_v25" },
+    ],
+    label: localized(
+      "Smart polish",
+      "Smart 润色",
+      "Smart 潤色",
+      "Smart 補正",
+      "تنقيح Smart",
+    ),
+    explainer: {
+      offDesc: localized(
+        "Standard transcription mode: returns speech directly as text.",
+        "标准转写模式：直接输出语音识别文本。",
+        "標準轉寫模式：直接輸出語音辨識文字。",
+        "標準文字起こしモード：音声をそのままテキスト化します。",
+        "وضع النسخ القياسي: يُخرج النص كما نُطق مباشرةً.",
+      ),
+      onDesc: localized(
+        "Smart polish mode: edits spoken corrections, additions, and deletions in place within the current utterance window. Delay is clamped automatically.",
+        "Smart 润色模式：在当前识别窗口内识别口语中的修改、补充或删除意图并返回润色稿；识别档位将按官方文档自动限制。",
+        "Smart 潤色模式：在目前辨識視窗內識別口語修改、補充或刪除意圖並回傳潤色稿；辨識檔位將自動限制。",
+        "Smart 補正モード：発話ウィンドウ内の修正・追加・削除意図を反映した編集テキストを返します。",
+        "وضع تنقيح Smart: يطبق التعديلات والإضافات والحذف المنطوق داخل النافذة الحالية.",
+      ),
+    },
+  },
+  {
+    key: "noiseSuppression",
+    type: "switch",
+    role: "runtime_option",
+    defaultValue: false,
+    visibleWhen: [
+      { field: "useNewAuth", equals: true },
+      { field: "model", in: REALTIME_MODEL_IDS },
+    ],
+    label: localized(
+      "Background noise suppression",
+      "背景降噪",
+      "背景降噪",
+      "背景ノイズ抑制",
+      "كتم ضوضاء الخلفية",
+    ),
+    explainer: {
+      offDesc: localized(
+        "Sends input audio directly without extra server-side noise suppression.",
+        "不对输入音频做额外的服务端降噪处理。",
+        "不對輸入音訊做額外的服務端降噪處理。",
+        "サーバー側の追加ノイズ抑制を行わず、入力音声をそのまま処理します。",
+        "يعالج الصوت المدخل مباشرةً دون كتم ضوضاء إضافي من الخادم.",
+      ),
+      onDesc: localized(
+        "Enables server-side noise suppression to reduce ambient background noise.",
+        "开启服务端降噪，减少环境背景噪音对识别结果的干扰。",
+        "開啟服務端降噪，減少環境背景噪音對辨識結果的干擾。",
+        "サーバー側のノイズ抑制を有効にし、周囲の雑音による認識への影響を抑えます。",
+        "يفعّل كتم الضوضاء من جهة الخادم لتقليل تشويش الخلفية.",
+      ),
+    },
+  },
+  {
+    key: "enableAccelerateText",
+    type: "switch",
+    role: "runtime_option",
+    defaultValue: false,
+    visibleWhen: [
+      { field: "useNewAuth", equals: true },
+      { field: "model", in: REALTIME_MODEL_IDS },
+    ],
+    label: localized(
+      "Accelerate text output",
+      "加速出字",
+      "加速出字",
+      "テキスト出力高速化",
+      "تسريع إخراج النص",
+    ),
+    explainer: {
+      offDesc: localized(
+        "Returns recognized text at the standard streaming pace.",
+        "按默认节奏返回流式识别结果。",
+        "依預設節奏回傳串流辨識結果。",
+        "既定のペースでストリーミング認識結果を返します。",
+        "يعيد نتائج التعرّف المتدفق بالوتيرة الافتراضية.",
+      ),
+      onDesc: localized(
+        "Outputs partial text earlier for lower perceived latency; interim text may revise more frequently.",
+        "更快输出首字和中间结果以降低感知延迟，但中间文字的修正次数可能增加。",
+        "更快輸出首字與中間結果以降低感知延遲，但中間文字修正次數可能增加。",
+        "途中結果をより早く出力して体感遅延を下げますが、確定前の修正が増える場合があります。",
+        "يُخرج النص المؤقت بشكل أسرع لتقليل التأخير الملموس، مع احتمال زيادة التعديلات المؤقتة.",
+      ),
+    },
+  },
+  {
     key: "ddcEnabled",
     type: "switch",
     role: "runtime_option",
     defaultValue: true,
     label: localized(
-      "Enable semantic smoothing (experimental)",
-      "启用语义顺滑（实验性）",
-      "啟用語義順滑（實驗性）",
-      "セマンティックスムージングを有効化（実験的）",
-      "تفعيل التنعيم الدلالي (تجريبي)",
+      "Enable semantic smoothing",
+      "启用语义顺滑",
+      "啟用語義順滑",
+      "セマンティックスムージングを有効化",
+      "تفعيل التنعيم الدلالي",
     ),
     explainer: {
       offDesc: localized(
@@ -1275,11 +2064,11 @@ const configSchema: ConfigFieldSpec[] = [
         "يُخرج نتائج التعرّف الخام دون معالجة إضافية.",
       ),
       onDesc: localized(
-        "Enables semantic smoothing to automatically optimize expression and formatting of recognition results. Experimental feature.",
-        "启用语义顺滑，自动优化识别结果的表达和格式。实验性功能。",
-        "啟用語義順滑，自動最佳化識別結果的表達和格式。實驗性功能。",
-        "意味スムージングを有効にして、認識結果の表現と書式設定を自動的に最適化します。実験的機能です。",
-        "يفعّل التنعيم الدلالي لتحسين التعبير والتنسيق تلقائياً. ميزة تجريبية.",
+        "Enables semantic smoothing to automatically optimize expression and formatting of recognition results.",
+        "启用语义顺滑，自动优化识别结果的表达和格式。",
+        "啟用語義順滑，自動最佳化識別結果的表達和格式。",
+        "意味スムージングを有効にして、認識結果の表現と書式設定を自動的に最適化します。",
+        "يفعّل التنعيم الدلالي لتحسين التعبير والتنسيق تلقائياً.",
       ),
     },
   },
@@ -1288,13 +2077,16 @@ const configSchema: ConfigFieldSpec[] = [
     type: "switch",
     role: "runtime_option",
     defaultValue: true,
-    visibleWhen: { field: "model", in: STREAMING_MODEL_IDS },
+    visibleWhen: [
+      { field: "useNewAuth", equals: false },
+      { field: "model", in: LEGACY_ONLY_STREAMING_MODEL_IDS },
+    ],
     label: localized(
-      "Enable two-pass recognition (experimental)",
-      "启用二遍识别（实验性）",
-      "啟用二遍識別（實驗性）",
-      "2パス認識を有効化（実験的）",
-      "تفعيل التعرّف بمرورتين (تجريبي)",
+      "Enable two-pass recognition",
+      "启用二遍识别",
+      "啟用二遍識別",
+      "2パス認識を有効化",
+      "تفعيل التعرّف بمرورتين",
     ),
     explainer: {
       offDesc: localized(
@@ -1320,11 +2112,11 @@ const configSchema: ConfigFieldSpec[] = [
     defaultValue: false,
     visibleWhen: { field: "model", in: STREAMING_MODEL_IDS },
     label: localized(
-      "Enable VAD segmentation (experimental)",
-      "启用 VAD 分句（实验性）",
-      "啟用 VAD 分句（實驗性）",
-      "VADセグメンテーションを有効化（実験的）",
-      "تفعيل تقسيم VAD (تجريبي)",
+      "Enable VAD segmentation",
+      "启用 VAD 分句",
+      "啟用 VAD 分句",
+      "VADセグメンテーションを有効化",
+      "تفعيل تقسيم VAD",
     ),
     explainer: {
       offDesc: localized(
@@ -1349,7 +2141,10 @@ const configSchema: ConfigFieldSpec[] = [
     role: "language",
     required: true,
     defaultValue: AUTO_LANGUAGE,
-    visibleWhen: { field: "model", in: STREAMING_MODEL_IDS },
+    visibleWhen: [
+      { field: "useNewAuth", equals: false },
+      { field: "model", in: LEGACY_ONLY_STREAMING_MODEL_IDS },
+    ],
     options: LANGUAGE_OPTIONS,
     label: localized(
       "Recognition language",
@@ -1383,27 +2178,34 @@ const plugin: AsrPlugin = {
     id: "volc",
     name: localized("Volcano Engine", "豆包语音", "豆包語音", "Volcano Engine", "Volcano Engine"),
     description: localized(
-      "Volcano Engine / Doubao speech recognition (streaming WebSocket, standard file submit/query, and turbo flash file recognition).",
-      "火山引擎 / 豆包语音识别（流式 WebSocket、普通文件提交/查询与极速文件识别）。",
-      "火山引擎 / 豆包語音辨識（串流 WebSocket、普通檔案提交/查詢與極速檔案辨識）。",
-      "Volcano Engine / Doubao 音声認識（ストリーミング WebSocket、標準ファイルの送信/照会、高速ファイル認識）。",
-      "التعرّف على الكلام عبر Volcano Engine / Doubao (بث WebSocket، وإرسال/استعلام الملفات القياسي، وتعرّف الملفات السريع).",
+      "Volcano Engine / Doubao speech recognition (Realtime 2.5/2.0 JSON WebSocket, legacy streaming WebSocket, standard file submit/query, and turbo flash file recognition).",
+      "火山引擎 / 豆包语音识别（新版 Realtime 2.5/2.0 JSON WebSocket、旧版二进制流式 WebSocket、普通文件提交/查询与极速文件识别）。",
+      "火山引擎 / 豆包語音辨識（新版 Realtime 2.5/2.0 JSON WebSocket、舊版二進位串流 WebSocket、普通檔案提交/查詢與極速檔案辨識）。",
+      "Volcano Engine / Doubao 音声認識（新 Realtime 2.5/2.0 JSON WebSocket、旧バイナリストリーミング WebSocket、標準ファイル、高速ファイル）。",
+      "التعرّف على الكلام عبر Volcano Engine / Doubao (بث Realtime 2.5/2.0 JSON WebSocket، وبث قديم، والملفات القياسية والسريعة).",
     ),
-    version: "1.1.0",
+    releaseNotes: localized(
+      "Added Doubao streaming ASR 2.5 (seed-asr-realtime-2.5-261225) with Smart polish mode. Note: 2.5 requires enabling the new X-Api-Key auth method, which also upgrades 2.0 streaming to the new JSON Realtime protocol (with delay tier, scenario, background noise suppression, and accelerated text options). Legacy App Key / Access Key users are encouraged to migrate to a new console API Key.",
+      "新增豆包流式语音识别 2.5 与 Smart 润色模式。请注意：使用 2.5 必须启用新版 X-Api-Key 鉴权；开启后 2.0 流式识别也会自动切换至新版 JSON Realtime 协议，并开放识别档位、识别场景、背景降噪与加速出字等选项。建议现有用户尽量迁移至新版控制台 API Key。",
+      "新增豆包串流語音辨識 2.5 與 Smart 潤色模式。請注意：使用 2.5 必須啟用新版 X-Api-Key 鑑權；開啟後 2.0 串流辨識也會自動切換至新版 JSON Realtime 協定，並開放辨識檔位、辨識場景、背景降噪與加速出字等選項。建議現有用戶儘量遷移至新版控制台 API Key。",
+      "Doubaoストリーミング音声認識 2.5 と Smart 補正モードを追加しました。2.5 の利用には新しい X-Api-Key 認証の有効化が必要です。有効化すると 2.0 も新しい JSON Realtime プロトコルに切り替わり、ディレイ・シナリオ・背景ノイズ抑制・高速出力が利用できます。旧認証をご利用の方は新しいコンソール API Key への移行をおすすめします。",
+      "تمت إضافة التعرّف المتدفق 2.5 ووضع تنقيح Smart. يتطلب الإصدار 2.5 تفعيل مصادقة X-Api-Key الجديدة، والتي تنقل 2.0 أيضاً إلى بروتوكول JSON Realtime الجديد. يُنصح بالترقية إلى مفتاح API الجديد.",
+    ),
+    version: "1.2.0",
     minApiVersion: 1,
     tags: ["online", "recommended", "streaming", "non_streaming", "chinese_dialect", "accurate"],
     capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "context_prompt"],
     allowedDomains: ["openspeech.bytedance.com"],
     batchAudioFormat: "wav_16k_mono",
     streamSampleRate: SAMPLE_RATE,
-    streamFrameMs: 200,
+    streamFrameMs: 100,
     logRedaction: {
       sensitiveHeaders: ["x-api-key", "x-api-access-key", "x-api-app-key"],
     },
     recordedAudioReplay: {
       rules: [
         {
-          when: { field: "model", in: ["", "doubao_streaming_v2"] },
+          when: { field: "model", in: ["", "doubao_streaming_v25", "doubao_streaming_v2"] },
           mode: "mapped_fallback",
           fallbackModel: "doubao_file_v2",
           fallbackModelLabel: localized(
@@ -1467,11 +2269,11 @@ const plugin: AsrPlugin = {
     if (missingCredentialMessage(creds) !== null) {
       return missingCredentialResult(creds);
     }
-    const model = resolveModel(ctx);
-    if (model.protocol === "standard_file") {
-      return recognizeStandardFile(audio, ctx, model, creds);
+    const batchModel = resolveBatchModel(resolveModel(ctx));
+    if (batchModel.protocol === "standard_file") {
+      return recognizeStandardFile(audio, ctx, batchModel, creds);
     }
-    return recognizeTurboFile(audio, ctx, model, creds);
+    return recognizeTurboFile(audio, ctx, batchModel, creds);
   },
 
   createStreamSession(ctx: AsrSessionContext, emitter: StreamEmitter): StreamSession {
