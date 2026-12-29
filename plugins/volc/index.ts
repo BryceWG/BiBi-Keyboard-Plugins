@@ -836,9 +836,6 @@ function buildRealtimeSessionCreateEvent(
   const transcription: Record<string, unknown> = {
     model: model.realtimeModel,
     delay,
-    extension: {
-      request: extRequest,
-    },
   };
   const words = collectHotwords(ctx);
   if (words.length > 0) {
@@ -867,6 +864,9 @@ function buildRealtimeSessionCreateEvent(
       audio: {
         input,
       },
+    },
+    extension: {
+      request: extRequest,
     },
   };
 }
@@ -910,6 +910,7 @@ function createRealtimeSession(
   const completedOrder: string[] = [];
   const completedByItemId = new Map<string, string>();
   const editByWindowIndex = new Map<number, string>();
+  const editedSourceItemIds = new Set<string>();
 
   function settleFinish(): void {
     const resolve = finishResolver;
@@ -986,10 +987,26 @@ function createRealtimeSession(
     return parts.join("");
   }
 
+  function joinUneditedCompletedTranscripts(): string {
+    const parts: string[] = [];
+    for (const id of completedOrder) {
+      if (editedSourceItemIds.has(id)) continue;
+      const segment = completedByItemId.get(id);
+      if (segment && segment.length > 0) parts.push(segment);
+    }
+    return parts.join("");
+  }
+
+  function buildSmartText(): string {
+    const edited = joinEditedTexts();
+    if (edited.length === 0) return joinCompletedTranscripts();
+    if (editedSourceItemIds.size === 0) return edited;
+    return edited + joinUneditedCompletedTranscripts();
+  }
+
   function buildFinalText(): string {
     if (useSmartMode) {
-      const edited = joinEditedTexts();
-      if (edited.length > 0) return edited;
+      return buildSmartText();
     }
     return joinCompletedTranscripts();
   }
@@ -1059,9 +1076,7 @@ function createRealtimeSession(
       if (finishing) return;
       const partial = readDirectText(payload.partial_transcript);
       if (partial.length === 0) return;
-      const prefix = useSmartMode
-        ? joinEditedTexts() || joinCompletedTranscripts()
-        : joinCompletedTranscripts();
+      const prefix = useSmartMode ? buildSmartText() : joinCompletedTranscripts();
       emitPartial(prefix + partial);
       return;
     }
@@ -1072,8 +1087,8 @@ function createRealtimeSession(
         completedOrder.push(itemId);
       }
       completedByItemId.set(itemId, transcript);
-      if (!finishing && !useSmartMode) {
-        const joined = joinCompletedTranscripts();
+      if (!finishing) {
+        const joined = useSmartMode ? buildSmartText() : joinCompletedTranscripts();
         if (joined.length > 0) emitPartial(joined);
       }
       return;
@@ -1086,8 +1101,14 @@ function createRealtimeSession(
           : editByWindowIndex.size;
       const editedText = readDirectText(payload.text);
       editByWindowIndex.set(windowIndex, editedText);
+      if (Array.isArray(payload.source_item_ids)) {
+        for (const rawId of payload.source_item_ids) {
+          const sourceId = readDirectText(rawId);
+          if (sourceId.length > 0) editedSourceItemIds.add(sourceId);
+        }
+      }
       if (!finishing && useSmartMode) {
-        const joined = joinEditedTexts();
+        const joined = buildSmartText();
         if (joined.length > 0) emitPartial(joined);
       }
       return;
@@ -2185,13 +2206,13 @@ const plugin: AsrPlugin = {
       "التعرّف على الكلام عبر Volcano Engine / Doubao (بث Realtime 2.5/2.0 JSON WebSocket، وبث قديم، والملفات القياسية والسريعة).",
     ),
     releaseNotes: localized(
-      "Added Doubao streaming ASR 2.5 (seed-asr-realtime-2.5-261225) with Smart polish mode. Note: 2.5 requires enabling the new X-Api-Key auth method, which also upgrades 2.0 streaming to the new JSON Realtime protocol (with delay tier, scenario, background noise suppression, and accelerated text options). Legacy App Key / Access Key users are encouraged to migrate to a new console API Key.",
-      "新增豆包流式语音识别 2.5 与 Smart 润色模式。请注意：使用 2.5 必须启用新版 X-Api-Key 鉴权；开启后 2.0 流式识别也会自动切换至新版 JSON Realtime 协议，并开放识别档位、识别场景、背景降噪与加速出字等选项。建议现有用户尽量迁移至新版控制台 API Key。",
-      "新增豆包串流語音辨識 2.5 與 Smart 潤色模式。請注意：使用 2.5 必須啟用新版 X-Api-Key 鑑權；開啟後 2.0 串流辨識也會自動切換至新版 JSON Realtime 協定，並開放辨識檔位、辨識場景、背景降噪與加速出字等選項。建議現有用戶儘量遷移至新版控制台 API Key。",
-      "Doubaoストリーミング音声認識 2.5 と Smart 補正モードを追加しました。2.5 の利用には新しい X-Api-Key 認証の有効化が必要です。有効化すると 2.0 も新しい JSON Realtime プロトコルに切り替わり、ディレイ・シナリオ・背景ノイズ抑制・高速出力が利用できます。旧認証をご利用の方は新しいコンソール API Key への移行をおすすめします。",
-      "تمت إضافة التعرّف المتدفق 2.5 ووضع تنقيح Smart. يتطلب الإصدار 2.5 تفعيل مصادقة X-Api-Key الجديدة، والتي تنقل 2.0 أيضاً إلى بروتوكول JSON Realtime الجديد. يُنصح بالترقية إلى مفتاح API الجديد.",
+      "Fixed Realtime session.create placing extension.request at the top level so Seed ASR 2.5 Smart polish, scenario, noise suppression, semantic smoothing, context, hotword recall, and accelerated text take effect properly; also improved multi-window Smart transcript merging using source_item_ids.",
+      "修复 Realtime 协议 session.create 中 extension.request 的顶层字段位置，使豆包 2.5 的 Smart 润色、识别场景、背景降噪、语义顺滑、上下文、热词召回与加速出字正式生效，并基于 source_item_ids 优化多窗口 Smart 润色文本拼接。",
+      "修正 Realtime 協定 session.create 中 extension.request 的頂層欄位位置，使豆包 2.5 的 Smart 潤色、辨識場景、背景降噪、語義順滑、上下文、熱詞召回與加速出字正式生效，並依 source_item_ids 最佳化多視窗 Smart 潤色文字拼接。",
+      "Realtime プロトコルの session.create における extension.request の配置をトップレベルに修正し、2.5 の Smart 補正・シナリオ・背景ノイズ抑制・セマンティックスムージング・コンテキスト・ホットワード・高速出力が正しく有効化されるようにしました。あわせて source_item_ids を用いた複数ウィンドウの結合も改善しました。",
+      "تم تصحيح موضع extension.request إلى المستوى الأعلى في session.create لتفعيل تنقيح Smart والسيناريو وكتم الضوضاء والتنعيم الدلالي والسياق والكلمات المفتاحية وتسريع الإخراج بشكل صحيح، مع تحسين دمج النوافذ المتعددة عبر source_item_ids.",
     ),
-    version: "1.2.0",
+    version: "1.2.1",
     minApiVersion: 1,
     tags: ["online", "recommended", "streaming", "non_streaming", "chinese_dialect", "accurate"],
     capabilities: ["batch", "streaming", "backup_candidate", "hotwords", "context_prompt"],
