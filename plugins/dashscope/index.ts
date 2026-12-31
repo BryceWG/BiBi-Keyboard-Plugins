@@ -178,12 +178,6 @@ const STREAM_CONTEXT_MODELS = new Set<string>([
   QWEN_AUDIO_30_STREAMING_MODEL,
   FUN_ASR_REALTIME_MODEL,
 ]);
-
-const NEAR_FIELD_VAD_MODELS = new Set<string>([
-  QWEN_AUDIO_4_STREAMING_MODEL,
-  QWEN_AUDIO_31_STREAMING_MODEL,
-  QWEN_AUDIO_31_MESSAGE_MODEL,
-]);
 function localized(en: string, zhCN: string, zhTW: string, ja: string, ar: string): LocalizedText {
   return {
     default: en,
@@ -790,6 +784,7 @@ function buildRecognitionParameters(
     if (hints.length > 0) parameters.language_hints = hints;
   }
   if (isV4) {
+    parameters.semantic_punctuation_enabled = true;
     parameters.heartbeat = true;
     parameters.intermediate_result_enabled = true;
     parameters.keep_dialect = keepDialect;
@@ -808,9 +803,6 @@ function buildRecognitionParameters(
       applyPolishParameters(parameters, model, autoPolish, polishMode, smoothPrompt);
     }
     parameters.pre_task_id = taskId;
-  }
-  if (NEAR_FIELD_VAD_MODELS.has(modelKey(model))) {
-    parameters.vad_model = "near_meeting_16k";
   }
   if (supportsPrecompiledHotwords(model) && vocabularyId !== null && vocabularyId.length > 0) {
     parameters.vocabulary_id = vocabularyId;
@@ -1329,8 +1321,9 @@ function createRecognitionStreamSession(
   function handleSentence(sentence: Record<string, unknown>): void {
     const sentenceText = readDirectText(sentence.text);
     if (sentenceText.trim().length === 0) return;
-    const isEnd = sentence.sentence_end === true ||
-      (sentence.end_time !== undefined && sentence.end_time !== null);
+    const isEnd = typeof sentence.sentence_end === "boolean"
+      ? sentence.sentence_end
+      : (sentence.end_time !== undefined && sentence.end_time !== null);
     if (isEnd) {
       currentTurnText = appendSentence(currentTurnText, sentenceText);
       currentTurnStash = "";
@@ -2659,13 +2652,13 @@ const plugin: AsrPlugin = {
       "Alibaba Qianwen（DashScope）音声認識（Fun-ASR / Qwen-Audio ファイル認識とリアルタイム WebSocket ストリーミング）。",
       "التعرّف على الكلام عبر Alibaba Qianwen (DashScope) (التعرّف على الملفات وبث WebSocket الفوري لنماذج Fun-ASR / Qwen-Audio).",
     ),
-    version: "1.4.0",
+    version: "1.4.1",
     releaseNotes: localized(
-      "Added Qwen-Audio-4-ASR streaming and non-streaming models with tiered/custom polish options, added streaming context support, and defaulted to near-field capture.",
-      "新增 Qwen-Audio-4-ASR 流式与非流式模型，支持分级/自定义润色设置；补充流式上下文支持，并默认启用近场拾音。",
-      "新增 Qwen-Audio-4-ASR 串流與非串流模型，支援分級/自訂潤色設定；補充串流上下文支援，並預設啟用近場收音。",
-      "Qwen-Audio-4-ASR のストリーミング／非ストリーミングモデルと段階的・カスタム整形設定を追加。ストリーミング文脈入力と近距離収音の既定化にも対応しました。",
-      "تمت إضافة نموذجي Qwen-Audio-4-ASR للبث وغير البث مع خيارات التنميق المتدرّجة والمخصّصة، ودعم السياق في البث مع تفعيل التقاط المجال القريب افتراضياً.",
+      "Added Qwen-Audio-4-ASR streaming and non-streaming models, added tiered polish levels and custom polish prompts for 4.0 streaming, and added streaming context support.",
+      "新增 Qwen-Audio-4-ASR 流式与非流式模型，支持 4.0 流式分级润色与自定义润色 Prompt，并补充流式上下文支持。",
+      "新增 Qwen-Audio-4-ASR 串流與非串流模型，支援 4.0 串流分級潤色與自訂潤色 Prompt，並補充串流上下文支援。",
+      "Qwen-Audio-4-ASR のストリーミング／非ストリーミングモデルを追加。4.0 ストリーミングでの段階的整形・カスタム整形プロンプトと、ストリーミング文脈入力に対応しました。",
+      "تمت إضافة نموذجي Qwen-Audio-4-ASR للبث وغير البث، مع دعم مستويات التنميق المتدرّجة وموجّه التنميق المخصّص لبث 4.0 ودعم السياق أثناء البث.",
     ),
     minApiVersion: 1,
     tags: ["online", "recommended", "streaming", "non_streaming", "chinese_dialect", "accurate"],
